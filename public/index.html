@@ -450,6 +450,11 @@ dialog .dl { display: flex; flex-direction: column; gap: 14px; }
 @media (max-width: 520px) { .fields { grid-template-columns: minmax(0, 1fr); } }
 .drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
 dialog.wide { width: min(880px, calc(100vw - 32px)); }
+.datasides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 520px) { .datasides { grid-template-columns: minmax(0, 1fr); } }
+.dataside { border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.dataside h4, .dataside p { margin: 0; }
+.dataside ul { margin: 0; padding-left: 18px; max-height: 200px; overflow: auto; overflow-wrap: anywhere; }
 .hfold { border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
 .hfold.warn { background: var(--warn-soft); border-color: transparent; }
 .hfold .flist { max-height: 180px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
@@ -1227,6 +1232,24 @@ html:not([data-workspace="karaoke"]) [data-karaoke-only] { display: none !import
     </div>
     <div class="btnrow" style="justify-content:flex-end">
       <button class="btn primary" data-tact="done">Done</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="dataDlg" aria-labelledby="dataTitle" class="wide">
+  <div class="dl">
+    <div class="headrow">
+      <h3 id="dataTitle">Which copy should the app keep?</h3>
+    </div>
+    <p class="note" id="dataIntro"></p>
+    <div class="datasides">
+      <section class="dataside" id="dataBrowser"></section>
+      <section class="dataside" id="dataFolder"></section>
+    </div>
+    <div class="btnrow">
+      <button class="btn" id="dataKeepBrowser">Keep this browser’s copy</button>
+      <button class="btn" id="dataKeepFolder">Keep the folder’s copy</button>
+      <button class="btn quiet" id="dataCancel">Cancel</button>
     </div>
   </div>
 </dialog>
@@ -4300,6 +4323,85 @@ var Workspace = (function () {
   }
   function ownsKey(workspace, realKey) { return typeof realKey === 'string' && realKey.indexOf(workspace.prefix) === 0; }
   return { HYMN: HYMN, KARAOKE: KARAOKE, fromPath: fromPath, storageKey: storageKey, ownsKey: ownsKey };
+})();
+
+/* Deciding what happens when a music folder is linked: import, write, ask or leave alone, plus backup file names. Pure functions. */
+var DataGuard = (function () {
+  var BROWSER_KEY = 'hp.browserId';
+  var KEEP_BACKUPS = 5;
+  var SHOWN_NAMES = 8;
+  function has(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
+  function parse(text) { try { return JSON.parse(text); } catch (e) { return null; } }
+  function newBrowserId(now, random) { return 'b' + now.toString(36) + random.toString(36).slice(2, 10); }
+  function stable(value) {
+    if (Array.isArray(value)) return '[' + value.map(stable).join(',') + ']';
+    if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(function (k) { return JSON.stringify(k) + ':' + stable(value[k]); }).join(',') + '}';
+    return JSON.stringify(value === undefined ? null : value);
+  }
+  function withoutSamples(meta) {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return meta;
+    var out = {};
+    Object.keys(meta).forEach(function (k) { if (k.indexOf('sample:') !== 0) out[k] = meta[k]; });
+    return out;
+  }
+  function summary(dataMap, keys) {
+    var map = dataMap || {}, saved = parse(map[keys.saved]), values = {};
+    var projects = saved && typeof saved === 'object' && !Array.isArray(saved) ? Object.keys(saved).sort() : [];
+    keys.work.forEach(function (k) {
+      var value = has(map, k) ? parse(map[k]) : null;
+      if (k === keys.libmeta) value = withoutSamples(value);
+      values[k] = value == null ? null : value;
+    });
+    return { projects: projects, fingerprint: stable(values) };
+  }
+  function isReal(sum) { return sum.projects.length > 0; }
+  function isEmpty(sum) {
+    var values = parse(sum.fingerprint) || {};
+    return Object.keys(values).every(function (k) {
+      var v = values[k];
+      if (v == null) return true;
+      if (Array.isArray(v)) return v.length === 0;
+      if (typeof v === 'object') return Object.keys(v).length === 0;
+      return false;
+    });
+  }
+  function decide(s) {
+    var file = s.file, browser = s.browser;
+    if (file.state === 'unreadable') return { action: 'blocked' };
+    if (file.state === 'missing') return { action: 'write' };
+    if (file.state !== 'ok') return { action: 'blocked' };
+    if (!isReal(browser.sum)) return { action: 'import' };
+    if (!isReal(file.sum)) return { action: 'write' };
+    if (file.sum.fingerprint === browser.sum.fingerprint) return { action: 'same' };
+    var paired = file.writer ? file.writer === s.browserId : !!s.resumed;
+    if (paired) return { action: (file.savedAt || 0) >= (browser.savedAt || 0) ? 'import' : 'write' };
+    return { action: 'ask' };
+  }
+  function baseOf(dataFile) { return String(dataFile).replace(/\.json$/i, ''); }
+  function escapeRegExp(text) { return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  function backupPattern(dataFile) { return new RegExp('^' + escapeRegExp(baseOf(dataFile)) + '\\.backup-(\\d{4}-\\d{2}-\\d{2})(?:-(\\d+))?\\.json$'); }
+  function backupName(dataFile, ymd, existingNames) {
+    var base = baseOf(dataFile) + '.backup-' + ymd, taken = {};
+    (existingNames || []).forEach(function (n) { taken[n] = true; });
+    var name = base + '.json';
+    for (var n = 2; taken[name]; n++) name = base + '-' + n + '.json';
+    return name;
+  }
+  function isBackupName(dataFile, name) { return backupPattern(dataFile).test(String(name)); }
+  function backupsToDrop(dataFile, names, keep) {
+    var pattern = backupPattern(dataFile);
+    var backups = names.map(function (name) {
+      var m = pattern.exec(String(name));
+      return m ? { name: name, date: m[1], n: m[2] ? +m[2] : 1 } : null;
+    }).filter(Boolean);
+    backups.sort(function (a, b) { return a.date !== b.date ? (a.date < b.date ? 1 : -1) : b.n - a.n; });
+    return backups.slice(keep).map(function (b) { return b.name; });
+  }
+  function describe(sum, savedAt, label) {
+    var show = label || function (k) { return k; }, count = sum.projects.length;
+    return { when: savedAt || 0, count: count, names: sum.projects.slice(0, SHOWN_NAMES).map(show), more: Math.max(0, count - SHOWN_NAMES) };
+  }
+  return { BROWSER_KEY: BROWSER_KEY, KEEP_BACKUPS: KEEP_BACKUPS, parse: parse, newBrowserId: newBrowserId, summary: summary, isReal: isReal, isEmpty: isEmpty, decide: decide, backupName: backupName, isBackupName: isBackupName, backupsToDrop: backupsToDrop, describe: describe };
 })();
 
 /* A karaoke song's second track: cleaning, role guesses, swapping and where it sounds. Pure functions. */
@@ -7602,7 +7704,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   var bootSavedAt = (function () { try { return JSON.parse(localStorage.getItem(sk('hp.savedAt'))) || 0; } catch (e) { return 0; } })();
   var onSaved = null; // set once the music folder is linked, to copy settings into it
   // Kept in this browser only: never bumps hp.savedAt, never goes into the folder file, never read back from it.
-  var LOCAL_KEYS = [PanelLayout.KEY, LineLabels.KEY, ProjectFolders.VIEW_KEY];
+  var LOCAL_KEYS = [PanelLayout.KEY, LineLabels.KEY, ProjectFolders.VIEW_KEY, DataGuard.BROWSER_KEY];
   function isLocalKey(k) { return LOCAL_KEYS.indexOf(k) >= 0; }
   function lsSet(k, v) {
     try {
@@ -9719,7 +9821,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     var n = libOrder.length, note;
     if (n && isSample(libOrder[0])) note = 'These are generated sample tones so you can try every control. They leave as soon as you add your own recordings.';
     else if (!n) note = 'Add the folder that holds your recordings. MP3 and WAV both work.';
-    else if (Link.handle && !Link.need) note = n + (n === 1 ? ' recording' : ' recordings') + ', playing straight from your folder “' + Link.handle.name + '”. Nothing is copied. Playlists and settings are saved in that folder as ' + DATA_FILE + (Link.savedAt ? ' (last saved ' + new Date(Link.savedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + ')' : '') + (Link.err ? '. ' + Link.err : '.');
+    else if (Link.handle && !Link.need && Link.blocked) note = n + (n === 1 ? ' recording' : ' recordings') + ', playing straight from your folder “' + Link.handle.name + '”. Its data file ' + DATA_FILE + ' couldn’t be read, so nothing is being saved there.';
+    else if (Link.handle && !Link.need) note = n +(n === 1 ? ' recording' : ' recordings') + ', playing straight from your folder “' + Link.handle.name + '”. Nothing is copied. Playlists and settings are saved in that folder as ' + DATA_FILE + (Link.savedAt ? ' (last saved ' + new Date(Link.savedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + ')' : '') + (Link.err ? '. ' + Link.err : '.');
     else note = n + (n === 1 ? ' recording in the library. ' : ' recordings in the library. ') + (ui.stored === true ? 'Copies are kept in this browser on this computer, so they will be here next time. Your original files stay where they are.' : ui.stored === false ? 'This browser could not keep copies, so add the folder again next time.' : '');
     $('libNote').textContent = note;
   }
@@ -18669,7 +18772,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   var metaCache = {};
   var scanning = false;
   var Link = {
-    handle: null, need: false, savedAt: 0, err: '', timer: null,
+    handle: null, need: false, savedAt: 0, err: '', timer: null, hold: false, blocked: false, note: '',
     supported: typeof window.showDirectoryPicker === 'function' && window.isSecureContext !== false && window.self === window.top
   };
   async function linkPerm(h, ask) {
@@ -18682,13 +18785,13 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     var h;
     try { h = await window.showDirectoryPicker({ id: WS.pickerId, mode: 'readwrite' }); }
     catch (e) { if (e && e.name === 'AbortError') return; ui.libMsg = { text: 'That folder could not be opened. ' + (e && e.message ? e.message : '') }; renderLibrary(); return; }
-    await openLinked(h);
+    await openLinked(h, false);
   }
   async function reconnectFolder() {
     if (!Link.handle) return pickMusicFolder();
     var st = 'denied';
     try { st = await linkPerm(Link.handle, true); } catch (e) { st = 'denied'; }
-    if (st === 'granted') await openLinked(Link.handle);
+    if (st === 'granted') await openLinked(Link.handle, true);
     else { ui.libMsg = { text: 'Access to “' + Link.handle.name + '” was not allowed. Press Reconnect and choose Allow, or pick the folder again with Change music folder.', relink: true }; renderLibrary(); }
   }
   function dataSnapshot() {
@@ -18697,11 +18800,24 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       var k = localStorage.key(i);
       if (Workspace.ownsKey(WS, k) && k !== sk('hp.savedAt') && k !== sk('hp.folder') && !LOCAL_KEYS.some(function (lk) { return k === sk(lk); })) data[k] = localStorage.getItem(k);
     }
-    return { app: WS.name, version: 1, savedAt: lsGet('hp.savedAt') || Date.now(), data: data };
+    return { app: WS.name, version: 1, savedAt: lsGet('hp.savedAt') || Date.now(), writer: browserId(), data: data };
   }
+  function browserId() {
+    var id = lsGet(DataGuard.BROWSER_KEY);
+    if (typeof id === 'string' && id) return id;
+    id = DataGuard.newBrowserId(Date.now(), Math.random());
+    lsSet(DataGuard.BROWSER_KEY, id);
+    return id;
+  }
+  var GUARD_KEYS = {
+    saved: sk('hp.saved'),
+    libmeta: sk('hp.libmeta'),
+    work: ['hp.saved', 'hp.libmeta', 'hp.folders', 'hp.scriptures', 'hp.scriptureUses', 'hp.fonts', ProjectFolders.KEY, 'hp.hymnSkip', 'hp.hymnFolders'].map(sk)
+  };
+  function problemText(e) { return e && e.message ? e.message : e && e.name ? e.name : 'unknown problem'; }
   async function writeData() {
     clearTimeout(Link.timer); Link.timer = null;
-    if (!Link.handle || Link.need) return;
+    if (!Link.handle || Link.need || Link.hold || Link.blocked) return;
     try {
       var fh = await Link.handle.getFileHandle(DATA_FILE, { create: true });
       var w = await fh.createWritable();
@@ -18713,11 +18829,29 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   }
   function scheduleWrite(ms) { clearTimeout(Link.timer); Link.timer = setTimeout(writeData, ms == null ? 1500 : ms); }
   async function readData() {
-    try {
-      var fh = await Link.handle.getFileHandle(DATA_FILE);
-      var obj = JSON.parse(await (await fh.getFile()).text());
-      return obj && obj.data ? obj : null;
-    } catch (e) { return null; }
+    var fh, text;
+    try { fh = await Link.handle.getFileHandle(DATA_FILE); }
+    catch (e) { return e && e.name === 'NotFoundError' ? { state: 'missing' } : { state: 'unreadable', error: problemText(e) }; }
+    try { text = await (await fh.getFile()).text(); }
+    catch (e) { return { state: 'unreadable', error: problemText(e) }; }
+    var obj = DataGuard.parse(text);
+    if (!obj || typeof obj !== 'object' || !obj.data || typeof obj.data !== 'object' || Array.isArray(obj.data)) return { state: 'unreadable', error: 'it isn’t a data file this app can read' };
+    return { state: 'ok', obj: obj, text: text };
+  }
+  // Saves a copy next to the data file before either side is replaced, keeping the newest few.
+  async function writeBackup(text) {
+    var names = [];
+    for await (var entry of Link.handle.values()) if (entry.kind === 'file') names.push(entry.name);
+    var name = DataGuard.backupName(DATA_FILE, ymd(new Date()), names);
+    var fh = await Link.handle.getFileHandle(name, { create: true }), w = await fh.createWritable();
+    await w.write(text);
+    await w.close();
+    var drop = DataGuard.backupsToDrop(DATA_FILE, names.concat([name]), DataGuard.KEEP_BACKUPS), failed = 0;
+    for (var i = 0; i < drop.length; i++) {
+      try { await Link.handle.removeEntry(drop[i]); } catch (e) { failed++; }
+    }
+    if (failed) Link.note = 'An old backup couldn’t be removed.';
+    return true;
   }
   // Load settings from the folder's file into this browser and refresh.
   function importData(obj) {
@@ -18746,15 +18880,59 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     resetHistory();
     renderFileName();
   }
-  async function openLinked(h) {
-    Link.handle = h; Link.need = false; Link.err = '';
-    onSaved = function () { if (Link.handle && !Link.need) scheduleWrite(); };
+  // resumed: the remembered folder is being opened again, not a folder chosen by hand.
+  // Nothing is written to the folder until DataGuard has settled which side wins.
+  async function openLinked(h, resumed) {
+    flushSave();
+    if (Link.timer && Link.handle && Link.handle !== h) await writeData();
+    clearTimeout(Link.timer); Link.timer = null;
+    Link.handle = h; Link.need = false; Link.err = ''; Link.hold = true; Link.blocked = false; Link.note = '';
+    onSaved = null;
+    var file = await readData();
+    var browserSavedAt = lsGet('hp.savedAt') || 0;
+    var browserSum = DataGuard.summary(dataSnapshot().data, GUARD_KEYS);
+    var fileSum = file.state === 'ok' ? DataGuard.summary(file.obj.data, GUARD_KEYS) : null;
+    var d = DataGuard.decide({
+      file: { state: file.state, savedAt: fileSum ? file.obj.savedAt || 0 : 0, writer: fileSum ? file.obj.writer || null : null, sum: fileSum },
+      browser: { savedAt: browserSavedAt, sum: browserSum },
+      browserId: browserId(),
+      resumed: !!resumed
+    });
+    if (d.action === 'blocked') {
+      Link.blocked = true; Link.hold = false;
+      Store.putRaw('assets', { key: 'root', handle: h });
+      await linkTail();
+      ui.libMsg = { text: 'Your data file “' + DATA_FILE + '” in “' + h.name + '” couldn’t be read (' + file.error + '), so the app left it alone and isn’t saving to that folder. Your music still plays. Fix or remove that file, then press Change music folder and pick the folder again.', relink: true };
+      renderLibrary();
+      return;
+    }
+    if (d.action === 'ask') { askWhichCopy(h, file, browserSum, fileSum, browserSavedAt); return; }
+    try {
+      if (d.action === 'write' && fileSum && !DataGuard.isEmpty(fileSum)) await writeBackup(file.text);
+      if (d.action === 'import' && !DataGuard.isEmpty(browserSum) && browserSum.fingerprint !== fileSum.fingerprint) await writeBackup(JSON.stringify(dataSnapshot(), null, 1));
+    } catch (e) { backupFailed(h, e); return; }
+    if (d.action === 'import') importData(file.obj);
+    await finishLink(h);
+    if (d.action !== 'import') scheduleWrite(500);
+  }
+  function backupFailed(h, e) {
+    Link.hold = true; Link.handle = null; onSaved = null;
+    ui.libMsg = { text: 'The app couldn’t save a backup in “' + h.name + '” (' + problemText(e) + '), so it changed nothing. Check the folder can be written to, then choose it again.', link: true };
+    renderLibrary();
+  }
+  async function finishLink(h) {
+    Link.hold = false;
+    onSaved = function () { if (Link.handle && !Link.need && !Link.hold && !Link.blocked) scheduleWrite(); };
     Store.putRaw('assets', { key: 'root', handle: h });
-    // the newer of the folder's file and this browser wins; a browser that
-    // had nothing saved when the page opened always takes the folder's copy
-    var data = await readData(), localAt = bootSavedAt;
-    if (data && (!localAt || data.savedAt >= localAt)) importData(data);
-    else scheduleWrite(500);
+    await linkTail();
+    if (Link.note) {
+      var m = ui.libMsg || {};
+      ui.libMsg = Object.assign({}, m, { text: (m.text ? m.text + ' ' : '') + Link.note });
+      Link.note = '';
+      renderLibrary();
+    }
+  }
+  async function linkTail() {
     // audio now comes from the folder, so drop any copies kept in the browser
     var recs = await Store.all('files');
     recs.forEach(function (r) { if (r.meta) metaCache[r.key] = r.meta; if (r.blob) Store.putRaw('files', { key: r.key, name: r.name, blob: null, meta: r.meta }); });
@@ -18762,6 +18940,61 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     await scanLinked(false);
     lastFolderCheck = Date.now();
   }
+  /* ---------- which copy to keep, when the browser and the folder differ ---------- */
+  var dataAsk = null;
+  function projectLabel(folderList) {
+    return function (key) {
+      var p = ProjectFolders.parseKey(key), folder = p.folder ? ProjectFolders.find(folderList, p.folder) : null;
+      return folder ? folder.name + ' / ' + p.name : p.name;
+    };
+  }
+  function dataSideHtml(heading, sum, savedAt, folderList) {
+    var info = DataGuard.describe(sum, savedAt, projectLabel(folderList));
+    var noun = WS.id === 'karaoke' ? 'project' : 'playlist';
+    var when = info.when ? new Date(info.when).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'not known';
+    return '<h4>' + esc(heading) + '</h4>' +
+      '<p>Last saved: ' + esc(when) + '</p>' +
+      '<p>' + info.count + ' ' + noun + (info.count === 1 ? '' : 's') + '</p>' +
+      '<ul>' + info.names.map(function (n) { return '<li>' + esc(n) + '</li>'; }).join('') + (info.more ? '<li>and ' + info.more + ' more</li>' : '') + '</ul>';
+  }
+  function setDataButtons(disabled) { ['dataKeepBrowser', 'dataKeepFolder', 'dataCancel'].forEach(function (id) { $(id).disabled = disabled; }); }
+  function askWhichCopy(h, file, browserSum, fileSum, browserSavedAt) {
+    dataAsk = { h: h, file: file, busy: false };
+    var fileFolders = ProjectFolders.cleanList(DataGuard.parse(file.obj.data[sk(ProjectFolders.KEY)]));
+    $('dataIntro').textContent = 'This browser and the folder “' + h.name + '” both have ' + (WS.id === 'karaoke' ? 'projects' : 'playlists') + ', and they’re different. Nothing has been saved to either one yet. The copy you don’t keep is saved as a backup file in the folder.';
+    setHTML($('dataBrowser'), dataSideHtml('In this browser', browserSum, browserSavedAt, projFolders));
+    setHTML($('dataFolder'), dataSideHtml('In the folder', fileSum, file.obj.savedAt || 0, fileFolders));
+    setDataButtons(false);
+    var dlg = $('dataDlg'); if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');
+  }
+  async function answerDataAsk(keep) {
+    var ask = dataAsk;
+    if (!ask || ask.busy) return;
+    ask.busy = true; setDataButtons(true);
+    try {
+      if (keep === 'browser') await writeBackup(ask.file.text);
+      else await writeBackup(JSON.stringify(dataSnapshot(), null, 1));
+    } catch (e) {
+      dataAsk = null; closeDlg('dataDlg'); backupFailed(ask.h, e); return;
+    }
+    dataAsk = null; closeDlg('dataDlg');
+    if (keep === 'folder') importData(ask.file.obj);
+    await finishLink(ask.h);
+    if (keep === 'browser') scheduleWrite(500);
+  }
+  function cancelLink() {
+    dataAsk = null;
+    Link.handle = null; Link.hold = false; onSaved = null;
+    clearTimeout(Link.timer); Link.timer = null;
+    ui.libMsg = { text: 'The folder wasn’t linked, and nothing changed in this browser or the folder. Choose your music folder again when you’re ready.', link: true };
+    renderLibrary();
+  }
+  (function () {
+    $('dataKeepBrowser').onclick = function () { answerDataAsk('browser'); };
+    $('dataKeepFolder').onclick = function () { answerDataAsk('folder'); };
+    $('dataCancel').onclick = function () { if (dataAsk && dataAsk.busy) return; closeDlg('dataDlg'); cancelLink(); };
+    $('dataDlg').addEventListener('cancel', function (ev) { if (dataAsk && dataAsk.busy) { ev.preventDefault(); return; } cancelLink(); });
+  })();
   function diskPath(libFolder) {
     // library folders start with the linked folder's own name
     var parts = libFolder ? libFolder.split('/') : [];
@@ -18850,7 +19083,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     $('rescan').hidden = false; $('addFolder').textContent = 'Change music folder';
     var st = 'denied';
     try { st = await linkPerm(h, false); } catch (e) { st = 'denied'; }
-    if (st === 'granted') return openLinked(h);
+    if (st === 'granted') return openLinked(h, true);
     Link.need = true;
     ui.libMsg = { text: 'To play your music, allow this page to open “' + h.name + '” again.', relink: true };
     renderLibrary();
@@ -18862,7 +19095,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   var lastFolderCheck = 0;
   async function checkFolderOnReturn() {
     var now = Date.now();
-    if (!FolderCheck.shouldCheck({ visible: !document.hidden, linked: !!Link.handle, needsPermission: Link.need, scanning: scanning, exporting: ui.exporting, now: now, lastCheckAt: lastFolderCheck })) return;
+    if (Link.hold) return;
+    if (!FolderCheck.shouldCheck({ visible: !document.hidden, linked: !!Link.handle, needsPermission: Link.need || Link.hold, scanning: scanning, exporting: ui.exporting, now: now, lastCheckAt: lastFolderCheck })) return;
     lastFolderCheck = now;
     var st = 'denied';
     try { st = await linkPerm(Link.handle, false); } catch (e) { st = 'denied'; }
