@@ -188,4 +188,41 @@ describe('noteText', () => {
       'Last exported 5 Jan 2026 at 07:00: music only.'
     );
   });
+
+  test('a show package names what went in it', () => {
+    assert.equal(
+      VocalExport.noteText({ date: '2026-12-12', time: '21:30', made: ['vocals', 'music'], pkg: 'show' }),
+      'Last exported 12 Dec 2026 at 21:30: show package (vocals and music only).'
+    );
+    assert.equal(
+      VocalExport.noteText({ date: '2026-12-12', time: '21:30', made: ['vocals'], pkg: 'show' }),
+      'Last exported 12 Dec 2026 at 21:30: show package (vocals).'
+    );
+  });
+});
+
+describe('the show package pick', () => {
+  const last = { date: '2026-12-12', time: '21:30', made: ['vocals', 'music'] };
+
+  test('show is a pick of its own and asks for both versions', () => {
+    assert.equal(VocalExport.cleanPick('show'), 'show');
+    assert.deepEqual(VocalExport.versionsFor('show'), ['vocals', 'music']);
+  });
+
+  test('withExport keeps the show mark', () => {
+    const out = VocalExport.withExport({ pick: 'show' }, ['vocals', 'music'], '2026-12-12', '21:30', 'show');
+    assert.deepEqual(out, { pick: 'show', last: Object.assign({}, last, { pkg: 'show' }) });
+  });
+
+  test('withExport without a package adds no mark', () => {
+    const out = VocalExport.withExport({ pick: 'both' }, ['vocals', 'music'], '2026-12-12', '21:30');
+    assert.equal('pkg' in out.last, false);
+  });
+
+  test('clean keeps pkg show and drops any other pkg', () => {
+    assert.deepEqual(VocalExport.clean({ pick: 'show', last: Object.assign({}, last, { pkg: 'show' }) }),
+      { pick: 'show', last: Object.assign({}, last, { pkg: 'show' }) });
+    assert.deepEqual(VocalExport.clean({ pick: 'show', last: Object.assign({}, last, { pkg: 'other' }) }),
+      { pick: 'show', last });
+  });
 });

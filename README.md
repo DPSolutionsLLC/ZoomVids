@@ -300,6 +300,22 @@ Known limits: in separate boxes, `=` only links to Column 1; with many columns e
 
 **Two versions.** In karaoke, **Export** has a **Versions** choice: **Both, as two files**, **With vocals** or **Music only**. Both is the default, and each project remembers your choice. Both files have the same picture. In the music-only one, every track marked Vocal is silent and every track marked Instrumental plays, whatever their Sound ticks say. The files end in `-with-vocals` and `-music-only`. Both are built in one pass, so it takes about as long as one. Export shows when you last exported and which versions you made. If no track is marked Vocal, the choice is greyed out and you get one file, as before. Clips over the music keep their own sound in both versions.
 
+**Show package for ShowRunner.** The fourth **Versions** choice, **Show package for ShowRunner**, makes one `.showsong` file for the ShowRunner app.
+
+1. Give the project a name. The package uses it as the song's title, so an unnamed project can't be exported this way.
+2. In **Export → Versions**, choose **Show package for ShowRunner**. The four formats grey out, because the package has its own.
+3. Under **Show package sound files**, choose **M4A, smaller** or **WAV, full quality**. If this browser can't make M4A, that choice is greyed out and says "M4A isn't available in this browser. Use WAV."
+4. Pick the video size and press **Export the mix**.
+5. Copy the `.showsong` file to both show laptops and open it in ShowRunner. Don't unzip it.
+
+What's inside: `video.mp4` (the lyrics video with no sound), `instrumental.m4a` or `.wav` (music only), `vocal.m4a` or `.wav` (with vocals), and `showsong.json` (the title, length and file list). Every file starts at the start of the project and runs the same length, so they play together.
+
+- **One sound file.** If no track is marked Vocal, the package can only have one sound file, Instrumental, with the project's sound as it is. If every song's sound comes from its vocal track, it has only With vocals. Either way the app asks first, and you can cancel. To get both, mark the vocal track as **Vocal** in **Tracks**.
+- **Length warning.** After building, the app checks that every file is the same length as the video. If one is clearly off, it says which and by how much, and you can **Save anyway** or **Cancel**. Try exporting again, or choose WAV.
+- **Speed and key** carry into the package. At 90% and key −3, the file is named like `Song-2026-12-14 (90%, -3 key).showsong`, and the title inside is `My Song (90%, -3 key)`.
+- **M4A timing.** M4A adds a few hundredths of a second of silence at the start. The app measures it once and leaves that much out of the start of each M4A file, so the sound lines up exactly with the video. The very start of the song (about 0.02–0.05 s, almost always silent) is left out.
+- Needs Chrome or Edge, because the video must be an MP4.
+
 **Project speed.** In karaoke, **Export** has **Speed and key of the song**. The speed goes from 75% to 125% in steps of 5% (100% is normal). Each project remembers its speed, and changing it is one Undo step.
 
 - **Keep the pitch** (the default) only changes the tempo, so the song is slower or faster but in the same key. **Let the pitch change with it** works like a tape: slower is lower, faster is higher. At 100% the pitch choice is greyed out.

@@ -1125,8 +1125,15 @@ html:not([data-workspace="karaoke"]) [data-karaoke-only] { display: none !import
             <label><input type="radio" name="vexp" id="vexpBoth" value="both"> Both, as two files</label>
             <label><input type="radio" name="vexp" id="vexpVocals" value="vocals"> With vocals</label>
             <label><input type="radio" name="vexp" id="vexpMusic" value="music"> Music only</label>
+            <label><input type="radio" name="vexp" id="vexpShow" value="show"> Show package for ShowRunner</label>
             <p class="note" id="versionsNote" style="width:100%"></p>
             <p class="note" id="versionsLast" style="width:100%"></p>
+          </fieldset>
+          <fieldset class="btnrow" id="showAudioRow" data-karaoke-only hidden style="border:0;padding:0;margin:0">
+            <legend class="note" style="width:100%;padding:0;margin-bottom:4px">Show package sound files</legend>
+            <label><input type="radio" name="showAudio" id="showAudioM4a" value="m4a"> M4A, smaller</label>
+            <label><input type="radio" name="showAudio" id="showAudioWav" value="wav"> WAV, full quality</label>
+            <p class="note" id="showAudioNote" style="width:100%"></p>
           </fieldset>
           <label data-hymn-only><input type="checkbox" id="markUsed"> Mark these recordings and scriptures as used on <input type="date" id="usedDate"></label>
           <div class="btnrow">
@@ -1251,6 +1258,14 @@ html:not([data-workspace="karaoke"]) [data-karaoke-only] { display: none !import
       <button class="btn" id="dataKeepFolder">Keep the folder’s copy</button>
       <button class="btn quiet" id="dataCancel">Cancel</button>
     </div>
+  </div>
+</dialog>
+
+<dialog id="askDlg" aria-labelledby="askTitle">
+  <div class="dl">
+    <div class="headrow"><h3 id="askTitle"></h3></div>
+    <p class="note" id="askText"></p>
+    <div class="btnrow"><button class="btn primary" id="askYes"></button><button class="btn quiet" id="askNo">Cancel</button></div>
   </div>
 </dialog>
 
@@ -1709,30 +1724,52 @@ var Engine = (function () {
     for (var i = 0; i < bytes.length; i++) crc = CRC[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
     return ~crc >>> 0;
   }
-  // A zip holding one uncompressed file. `parts` are Uint8Arrays in order.
-  function zipOne(name, parts) {
-    var enc = [], i;
-    for (i = 0; i < name.length; i++) { var ch = name.charCodeAt(i); enc.push(ch < 128 ? ch : 95); }
-    var size = 0, crc = 0;
-    for (i = 0; i < parts.length; i++) { size += parts[i].length; crc = crc32(parts[i], crc); }
-    function header(sig, extra) {
-      var b = new ArrayBuffer(extra ? 46 : 30), v = new DataView(b), o = 4;
-      v.setUint32(0, sig, true);
-      if (extra) { v.setUint16(o, 20, true); o += 2; }
-      v.setUint16(o, 20, true); v.setUint16(o + 2, 0, true); v.setUint16(o + 4, 0, true);
-      v.setUint16(o + 6, 0, true); v.setUint16(o + 8, 0x21, true);
-      v.setUint32(o + 10, crc, true); v.setUint32(o + 14, size, true); v.setUint32(o + 18, size, true);
-      v.setUint16(o + 22, enc.length, true); v.setUint16(o + 24, 0, true);
-      return new Uint8Array(b);
-    }
-    var nameBytes = new Uint8Array(enc);
-    var local = header(0x04034b50, false), central = header(0x02014b50, true);
+  // A zip of uncompressed files. Each file is { name, parts }, and `parts` are Uint8Arrays in order.
+  var ZIP_LIMIT = 0xFFFFFFFF;
+  function zipFiles(files) {
+    var seen = {}, locals = [], centrals = [], offset = 0, centralSize = 0;
+    function tooLarge() { return new Error('the package is larger than 4 GB, which a zip can’t hold'); }
+    var planned = 22;
+    files.forEach(function (file) {
+      var bytes = 0;
+      file.parts.forEach(function (p) { bytes += p.length; });
+      if (bytes >= ZIP_LIMIT) throw tooLarge();
+      planned += 76 + 2 * file.name.length + bytes;
+    });
+    if (planned >= ZIP_LIMIT) throw tooLarge();
+    files.forEach(function (file) {
+      var enc = [], i;
+      for (i = 0; i < file.name.length; i++) { var ch = file.name.charCodeAt(i); enc.push(ch < 128 ? ch : 95); }
+      var key = String.fromCharCode.apply(null, enc);
+      if (seen[key]) throw new Error('the package has two files named ' + key);
+      seen[key] = true;
+      var size = 0, crc = 0;
+      for (i = 0; i < file.parts.length; i++) { size += file.parts[i].length; crc = crc32(file.parts[i], crc); }
+      function header(sig, extra) {
+        var b = new ArrayBuffer(extra ? 46 : 30), v = new DataView(b), o = 4;
+        v.setUint32(0, sig, true);
+        if (extra) { v.setUint16(o, 20, true); o += 2; }
+        v.setUint16(o, 20, true); v.setUint16(o + 2, 0, true); v.setUint16(o + 4, 0, true);
+        v.setUint16(o + 6, 0, true); v.setUint16(o + 8, 0x21, true);
+        v.setUint32(o + 10, crc, true); v.setUint32(o + 14, size, true); v.setUint32(o + 18, size, true);
+        v.setUint16(o + 22, enc.length, true); v.setUint16(o + 24, 0, true);
+        if (extra) v.setUint32(42, offset, true);
+        return new Uint8Array(b);
+      }
+      var nameBytes = new Uint8Array(enc), local = header(0x04034b50, false), central = header(0x02014b50, true);
+      locals.push(local, nameBytes);
+      for (i = 0; i < file.parts.length; i++) locals.push(file.parts[i]);
+      centrals.push(central, nameBytes);
+      offset += local.length + nameBytes.length + size;
+      centralSize += central.length + nameBytes.length;
+    });
     var end = new ArrayBuffer(22), ev = new DataView(end);
-    ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, 1, true); ev.setUint16(10, 1, true);
-    ev.setUint32(12, central.length + nameBytes.length, true);
-    ev.setUint32(16, local.length + nameBytes.length + size, true);
-    return [local, nameBytes].concat(parts, [central, nameBytes, new Uint8Array(end)]);
+    ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true);
+    ev.setUint32(12, centralSize, true);
+    ev.setUint32(16, offset, true);
+    return locals.concat(centrals, [new Uint8Array(end)]);
   }
+  function zipOne(name, parts) { return zipFiles([{ name: name, parts: parts }]); }
 
   /* ---------- sample tones ---------- */
 
@@ -1760,7 +1797,7 @@ var Engine = (function () {
   return {
     SR: SR, dbToGain: dbToGain, gainToDb: gainToDb, loudness: loudness, analyze: analyze,
     layout: layout, singlePlan: singlePlan, captions: captions, captionAt: captionAt, CAP_FADE: CAP_FADE, keysBetween: keysBetween, renderBlock: renderBlock,
-    toInt16: toInt16, interleave: interleave, wavHeader: wavHeader, crc32: crc32, zipOne: zipOne,
+    toInt16: toInt16, interleave: interleave, wavHeader: wavHeader, crc32: crc32, zipOne: zipOne, zipFiles: zipFiles,
     sampleTone: sampleTone
   };
 })();
@@ -4523,13 +4560,14 @@ var ClipMute = (function () {
 
 /* Karaoke export versions: with vocals, music only, and the project's last-export note. Pure functions. */
 var VocalExport = (function () {
-  var PICKS = ['both', 'vocals', 'music'];
+  var PICKS = ['both', 'vocals', 'music', 'show'];
   var VERSIONS = ['vocals', 'music'];
+  var SHOW_LABELS = { vocals: 'vocals', music: 'music only' };
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   function cleanPick(p) { return PICKS.indexOf(p) >= 0 ? p : 'both'; }
   function versionsFor(pick) {
     var p = cleanPick(pick);
-    return p === 'both' ? ['vocals', 'music'] : [p];
+    return p === 'both' || p === 'show' ? ['vocals', 'music'] : [p];
   }
   function applyRule(track, version) {
     if (version === 'vocals') {
@@ -4575,7 +4613,10 @@ var VocalExport = (function () {
     if (typeof last.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(last.date)) return null;
     if (typeof last.time !== 'string' || !/^\d{2}:\d{2}$/.test(last.time)) return null;
     var made = cleanMade(last.made);
-    return made ? { date: last.date, time: last.time, made: made } : null;
+    if (!made) return null;
+    var out = { date: last.date, time: last.time, made: made };
+    if (last.pkg === 'show') out.pkg = 'show';
+    return out;
   }
   function clean(raw) {
     var out = { pick: cleanPick(raw && raw.pick) };
@@ -4588,14 +4629,19 @@ var VocalExport = (function () {
     if (state && state.last) out.last = state.last;
     return out;
   }
-  function withExport(state, made, date, time) {
-    return { pick: cleanPick(state && state.pick), last: { date: date, time: time, made: made.slice() } };
+  function withExport(state, made, date, time, pkg) {
+    var last = { date: date, time: time, made: made.slice() };
+    if (pkg === 'show') last.pkg = 'show';
+    return { pick: cleanPick(state && state.pick), last: last };
   }
   function noteText(last) {
     if (!last) return null;
     var parts = last.date.split('-');
     var dayText = parseInt(parts[2], 10) + ' ' + MONTHS[parseInt(parts[1], 10) - 1] + ' ' + parts[0];
-    return 'Last exported ' + dayText + ' at ' + last.time + ': ' + last.made.map(label).join(' and ') + '.';
+    var what = last.pkg === 'show'
+      ? 'show package (' + last.made.map(function (v) { return SHOW_LABELS[v]; }).join(' and ') + ')'
+      : last.made.map(label).join(' and ');
+    return 'Last exported ' + dayText + ' at ' + last.time + ': ' + what + '.';
   }
   return {
     PICKS: PICKS, cleanPick: cleanPick, versionsFor: versionsFor, forVersion: forVersion, check: check,
@@ -4606,7 +4652,7 @@ var VocalExport = (function () {
 /* The Export file name: the project's name (or a remembered one) plus a date. Pure functions. */
 var ExportName = (function () {
   var BAD = /[\\/:*?"<>|]+/g;
-  var EXT = /\.(mp3|wav|zip|webm|mp4)$/i;
+  var EXT = /\.(mp3|wav|zip|webm|mp4|m4a|showsong)$/i;
   var DATE_END = /[-_ ]*\d{4}-\d{2}-\d{2}$/;
   function safe(s) { return String(s == null ? '' : s).trim().replace(BAD, '-').replace(EXT, '').trim(); }
   function clean(raw) {
@@ -4672,6 +4718,102 @@ var ProjectSpeed = (function () {
     DEFAULTS: DEFAULTS, MIN: MIN, MAX: MAX, STEP: STEP, KEY_MIN: KEY_MIN, KEY_MAX: KEY_MAX,
     clean: clean, steps: steps, factor: factor, isNormal: isNormal, outputLength: outputLength, songTimeAt: songTimeAt, label: label, fileSuffix: fileSuffix,
     semis: semis, keyRatio: keyRatio, isOriginalKey: isOriginalKey, isUnchanged: isUnchanged, keySteps: keySteps, keyText: keyText
+  };
+})();
+
+/* The show package for ShowRunner: which sound files go in, the showsong.json details file, length checks,
+   and finding how late an encoded sound starts. Pure functions. */
+var ShowPackage = (function () {
+  var FORMAT = 'showsong', FORMAT_VERSION = 1, EXT = 'showsong';
+  var ROLES = ['instrumental', 'vocal'];
+  var WARNINGS = {
+    noVocal: 'No track in this project is marked Vocal, so the package will have one sound file, Instrumental, with the project\'s sound as it is now. To include a with-vocals track, mark the vocal track as Vocal in Tracks.',
+    onlyVocal: 'Every song\'s sound comes from its vocal track, so a music-only track would be silent. The package will have one sound file, With vocals.'
+  };
+  function music(audio) { return { version: 'music', file: 'instrumental.' + audio, role: 'instrumental', label: 'Instrumental' }; }
+  function vocal(audio) { return { version: 'vocals', file: 'vocal.' + audio, role: 'vocal', label: 'With vocals' }; }
+  function tracksFor(opts) {
+    var audio = opts.audio;
+    if (audio !== 'wav' && audio !== 'm4a') throw new Error('unknown sound file type ' + audio);
+    if (!opts.hasVocal) return { tracks: [music(audio)], warning: 'noVocal' };
+    if (!opts.musicHasSound) return { tracks: [vocal(audio)], warning: 'onlyVocal' };
+    return { tracks: [music(audio), vocal(audio)], warning: null };
+  }
+  function warningText(warning) { return warning ? WARNINGS[warning] || null : null; }
+  function titleFor(name, suffix) {
+    var base = typeof name === 'string' ? name.trim() : '';
+    return base ? base + (suffix || '') : null;
+  }
+  function isLength(n) { return typeof n === 'number' && isFinite(n) && n > 0; }
+  function durationSeconds(outLen) {
+    if (!isLength(outLen)) throw new Error('the show package needs a length above zero');
+    return Math.round(outLen * 100) / 100;
+  }
+  function filled(s) { return typeof s === 'string' && s.trim() !== ''; }
+  function manifest(opts) {
+    function missing(what) { return new Error('the show package is missing its ' + what); }
+    if (!filled(opts.title)) throw missing('title');
+    if (!isLength(opts.durationSeconds)) throw missing('length');
+    if (!Array.isArray(opts.tracks) || !opts.tracks.length) throw missing('sound files');
+    var tracks = opts.tracks.map(function (t) {
+      if (!t || !filled(t.file)) throw missing('sound file name');
+      if (ROLES.indexOf(t.role) < 0) throw missing('sound file role');
+      if (!filled(t.label)) throw missing('sound file label');
+      return { file: t.file, role: t.role, label: t.label };
+    });
+    if (typeof opts.createdAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(opts.createdAt)) throw missing('date');
+    return {
+      format: FORMAT, formatVersion: FORMAT_VERSION, title: opts.title, durationSeconds: opts.durationSeconds,
+      video: 'video.mp4', tracks: tracks, createdBy: 'ZoomMedia', createdAt: opts.createdAt
+    };
+  }
+  function tolerance(fps) { return Math.max(0.1, 1 / fps + 0.01); }
+  function lengthCheck(expected, files, tol) {
+    var worst = null;
+    files.forEach(function (f) {
+      var diff = f.seconds - expected;
+      if (!worst || Math.abs(diff) > Math.abs(worst.diff)) worst = { name: f.name, diff: diff };
+    });
+    return { ok: !!worst && Math.abs(worst.diff) <= tol, worst: worst };
+  }
+  function mismatchText(check, audio) {
+    var d = check.worst.diff;
+    return check.worst.name + ' runs ' + Math.abs(d).toFixed(2) + ' s ' + (d < 0 ? 'shorter' : 'longer') +
+      ' than the video. Small differences are normal, but this one isn\'t. Try exporting again' +
+      (audio === 'm4a' ? ' or choose WAV' : '') + '. If it keeps happening, it\'s a ZoomMedia bug.';
+  }
+  function findLead(ref, got, maxLag) {
+    var a = 0, b = ref.length - 1;
+    while (a <= b && ref[a] === 0) a++;
+    while (b >= a && ref[b] === 0) b--;
+    if (a > b) return { lag: 0, score: 0 };
+    var refEnergy = 0, i;
+    for (i = a; i <= b; i++) refEnergy += ref[i] * ref[i];
+    var best = { lag: 0, score: 0 };
+    for (var lag = 0; lag <= maxLag; lag++) {
+      var dot = 0, gotEnergy = 0;
+      for (i = a; i <= b; i++) {
+        var j = i + lag, g = j < got.length ? got[j] : 0;
+        dot += ref[i] * g; gotEnergy += g * g;
+      }
+      if (!gotEnergy) continue;
+      var score = dot / Math.sqrt(refEnergy * gotEnergy);
+      if (score > best.score) best = { lag: lag, score: score };
+    }
+    return best;
+  }
+  function probeSignal(sr) {
+    var out = new Float32Array(sr), start = Math.round(0.25 * sr), n = Math.round(0.1 * sr), seed = 12345;
+    for (var i = 0; i < n; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      out[start + i] = (seed / 4294967296 * 2 - 1) * 0.5;
+    }
+    return out;
+  }
+  return {
+    FORMAT: FORMAT, FORMAT_VERSION: FORMAT_VERSION, EXT: EXT,
+    tracksFor: tracksFor, warningText: warningText, titleFor: titleFor, durationSeconds: durationSeconds, manifest: manifest,
+    tolerance: tolerance, lengthCheck: lengthCheck, mismatchText: mismatchText, findLead: findLead, probeSignal: probeSignal
   };
 })();
 
@@ -15764,8 +15906,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   function quotedNames(names) { return names.map(function (n) { return '“' + n + '”'; }).join(', '); }
   function renderVersions() {
     var st = VocalExport.clean(mix.vocalExport), ck = VocalExport.check(mix.items);
-    var radios = { both: 'vexpBoth', vocals: 'vexpVocals', music: 'vexpMusic' };
-    Object.keys(radios).forEach(function (p) { $(radios[p]).checked = st.pick === p; $(radios[p]).disabled = !ck.available; });
+    var radios = { both: 'vexpBoth', vocals: 'vexpVocals', music: 'vexpMusic', show: 'vexpShow' };
+    Object.keys(radios).forEach(function (p) { $(radios[p]).checked = st.pick === p; $(radios[p]).disabled = p === 'show' ? false : !ck.available; });
     var note = [];
     if (!ck.available) note.push('Mark a song\'s vocal track as Vocal in Tracks to export a music-only version too.');
     else {
@@ -15779,6 +15921,17 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     $('versionsLast').textContent = VocalExport.noteText(st.last) || '';
   }
   function twoFiles() { return WS.id === 'karaoke' && VocalExport.check(mix.items).available && VocalExport.clean(mix.vocalExport).pick === 'both'; }
+  function showPick() { return WS.id === 'karaoke' && VocalExport.clean(mix.vocalExport).pick === 'show'; }
+  function showAudio() { return ui.showAudio === 'm4a' && ui.m4aOk !== false ? 'm4a' : 'wav'; }
+  function musicHasSound() { return VocalExport.forVersion(mix.items, 'music').some(function (it) { return !it.mute || !!(it.pair && !it.pair.mute); }); }
+  function showTracks(audio) { return ShowPackage.tracksFor({ hasVocal: VocalExport.check(mix.items).available, musicHasSound: musicHasSound(), audio: audio }); }
+  var AAC_CONFIG = { codec: 'mp4a.40.2', sampleRate: SR, numberOfChannels: 2, bitrate: 192000 };
+  async function checkM4a() {
+    try {
+      ui.m4aOk = typeof Mp4Muxer !== 'undefined' && typeof AudioEncoder !== 'undefined' && (await AudioEncoder.isConfigSupported(AAC_CONFIG)).supported === true;
+    } catch (e) { ui.m4aOk = false; }
+    renderExportNote();
+  }
   function renderFileName() {
     var auto = defaultFileName(), key = [mix.folder || '', mix.name || '', mix.exportName || '', exportDate()].join('|');
     if (key !== ui.fileKey) { ui.fileKey = key; ui.fileTyped = null; }
@@ -15796,9 +15949,18 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     $('fmtMp3').disabled = !mp3ok; $('fmtWebm').disabled = !canWebm; $('fmtVideo').disabled = !canVideo;
     if ((ui.format === 'mp3' && !mp3ok) || (ui.format === 'webm' && !canWebm) || (ui.format === 'video' && !canVideo)) ui.format = 'wav';
     ['Mp3', 'Wav', 'Webm', 'Video'].forEach(function (k) { $('fmt' + k).checked = ui.format === k.toLowerCase(); });
-    $('vidSizeRow').hidden = ui.format !== 'video';
+    var show = showPick();
+    if (show) ['Mp3', 'Wav', 'Webm', 'Video'].forEach(function (k) { $('fmt' + k).disabled = true; });
+    $('vidSizeRow').hidden = !show && ui.format !== 'video';
     $('vidSize').value = String(ui.vidSize);
-    $('exportBtn').disabled = ui.exporting || !plan.total;
+    $('showAudioRow').hidden = !show;
+    if (show) {
+      $('showAudioM4a').disabled = ui.m4aOk === false;
+      $('showAudioM4a').checked = showAudio() === 'm4a'; $('showAudioWav').checked = showAudio() === 'wav';
+      $('showAudioNote').textContent = ui.m4aOk === false ? 'M4A isn\'t available in this browser. Use WAV.'
+        : 'Makes one .showsong file with a silent video and the sound files, all starting together, for the ShowRunner app.';
+    }
+    $('exportBtn').disabled = ui.exporting || !plan.total || (show && !canVideo);
     var full = ui.expLen === 'full' && !ProjectLength.isAuto(WS.id);
     $('lenMix').checked = !full; $('lenFull').checked = full;
     var ce = contentEnd(), k = outFactor(), pct = ProjectSpeed.clean(mix.opts.speed).pct, ceOut = ProjectSpeed.outputLength(ce, k);
@@ -15812,8 +15974,13 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     if (!plan.total) { say(''); return; }
     var v = videoShape();
     var rate = { mp3: 24000, wav: 192000, webm: 20000, video: (v.bitrate * 0.8 + 160000) / 8 }[ui.format];
+    if (show) rate = (v.bitrate * 0.8) / 8 + showTracks(showAudio()).tracks.length * (showAudio() === 'wav' ? 192000 : 24000);
     var songLen = exportLen(), outLen = ProjectSpeed.outputLength(songLen, k), mb = outLen * rate / 1e6;
     var extra = '';
+    if (show) {
+      say((k === 1 ? fmt(songLen) : fmt(outLen) + ' at ' + pct + '% (' + fmt(songLen) + ' at normal speed)') + ', about ' + (mb < 10 ? mb.toFixed(1) : Math.round(mb)) + ' MB, one .showsong file.' + (canVideo ? '' : ' Video export needs Chrome or Edge.'));
+      return;
+    }
     if (!mp3ok) extra += ' MP3 needs an internet connection when the page loads.';
     if (!canVideo) extra += ' Video export needs Chrome or Edge.';
     if (ui.format === 'video') {
@@ -15901,27 +16068,70 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     if (await ok({ codec: 'vp8', width: v.W, height: v.H, bitrate: v.bitrate, framerate: v.fps })) out.push({ container: 'webm', vcodec: 'vp8', vmux: 'V_VP8', acodec: 'opus', amux: 'A_OPUS' });
     return out;
   }
-  function makeMuxer(how, withVideo, v, sink) {
+  function makeMuxer(how, withVideo, v, sink, withAudio) {
     var target = new (how.container === 'mp4' ? Mp4Muxer : WebMMuxer).StreamTarget({ onData: function (d, pos) { sink.write(d, pos); }, chunked: true });
     return how.container === 'mp4'
       ? new Mp4Muxer.Muxer({ target: target, fastStart: false, firstTimestampBehavior: 'offset',
           video: withVideo ? { codec: how.vmux, width: v.W, height: v.H, frameRate: v.fps } : undefined,
-          audio: { codec: how.amux, sampleRate: SR, numberOfChannels: 2 } })
+          audio: withAudio === false ? undefined : { codec: how.amux, sampleRate: SR, numberOfChannels: 2 } })
       : new WebMMuxer.Muxer({ target: target, firstTimestampBehavior: 'offset',
           video: withVideo ? { codec: how.vmux, width: v.W, height: v.H, frameRate: v.fps } : undefined,
           audio: { codec: how.amux, sampleRate: SR, numberOfChannels: 2 } });
   }
+  // The browser's AAC encoder puts a little silence before the sound. Measure how much once,
+  // by encoding a short known burst and finding where it lands after decoding.
+  var aacLead = null;
+  async function measureAacLead() {
+    var ref = ShowPackage.probeSignal(SR), sink = new Media.Sink(), err = null, ae = null, decoded;
+    try {
+      var muxer = makeMuxer({ container: 'mp4', amux: 'aac' }, false, null, sink);
+      ae = new AudioEncoder({ output: function (c, m) { muxer.addAudioChunk(c, m); }, error: function (e) { err = e; } });
+      ae.configure(AAC_CONFIG);
+      for (var s = 0; s < ref.length; s += 1024) {
+        var n = Math.min(1024, ref.length - s), data = new Float32Array(n * 2);
+        data.set(ref.subarray(s, s + n), 0); data.set(ref.subarray(s, s + n), n);
+        var ad = new AudioData({ format: 'f32-planar', sampleRate: SR, numberOfFrames: n, numberOfChannels: 2, timestamp: Math.round(s / SR * 1e6), data: data });
+        ae.encode(ad); ad.close();
+      }
+      await ae.flush();
+      if (err) throw err;
+      muxer.finalize();
+      decoded = await Pcm.decode(await sink.blob('audio/mp4').arrayBuffer());
+    } catch (e) {
+      throw new Error('M4A sound could not be checked in this browser (' + errText(e, 'unknown problem') + '); choose WAV');
+    } finally {
+      try { if (ae && ae.state !== 'closed') ae.close(); } catch (e) { /* fine */ }
+    }
+    var r = ShowPackage.findLead(ref, decoded.getChannelData(0), Math.round(0.2 * SR));
+    if (r.score < 0.5) throw new Error('M4A sound could not be checked in this browser; choose WAV');
+    aacLead = r.lag;
+    return aacLead;
+  }
   // One picture, one or more soundtracks: every plan gets its own file,
   // and the video is drawn and encoded once and added to all of them.
-  async function encodeMedia(pls, withVideo, how, len) {
+  // With `show` ({ audio: 'wav' | 'm4a', lead }), the video goes in its own silent MP4
+  // and each plan becomes a sound-only file, all from the same pass.
+  async function encodeMedia(pls, withVideo, how, len, show) {
+    if (show && (!withVideo || how.container !== 'mp4')) throw new Error('the show package needs an MP4 video');
     var v = videoShape(), err = null, bgp = null;
+    var m4a = !!show && show.audio === 'm4a', wav = !!show && show.audio === 'wav';
     var sinks = pls.map(function () { return new Media.Sink(); });
-    var muxers = sinks.map(function (sink) { return makeMuxer(how, withVideo, v, sink); });
+    var videoSink = show ? new Media.Sink() : null;
+    var videoMuxer = show ? makeMuxer(how, true, v, videoSink, false) : null;
+    var muxers = sinks.map(function (sink) {
+      if (wav) return null;
+      return m4a ? makeMuxer({ container: 'mp4', amux: 'aac' }, false, null, sink) : makeMuxer(how, withVideo, v, sink);
+    });
     var aes = muxers.map(function (muxer) {
+      if (!muxer) return null;
       var ae = new AudioEncoder({ output: function (c, m) { muxer.addAudioChunk(c, m); }, error: function (e) { err = e; } });
-      ae.configure({ codec: how.acodec, sampleRate: SR, numberOfChannels: 2, bitrate: 160000 });
+      ae.configure(m4a ? AAC_CONFIG : { codec: how.acodec, sampleRate: SR, numberOfChannels: 2, bitrate: 160000 });
       return ae;
     });
+    var liveAes = aes.filter(Boolean);
+    var wavParts = pls.map(function () { return []; });
+    var sent = pls.map(function () { return 0; });
+    var skip = pls.map(function () { return m4a ? show.lead : 0; });
     var ve = null, cv = null, g = null, clips = {}, clipFrames = {};
     function exportSource(layer) {
       if (layer.kind === 'image') {
@@ -15947,7 +16157,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
         }
         var vcfg = { codec: how.vcodec, width: v.W, height: v.H, bitrate: v.bitrate, framerate: v.fps };
         if (how.vmux === 'avc') vcfg.avc = { format: 'avc' };
-        ve = new VideoEncoder({ output: function (c, m) { muxers.forEach(function (mx) { mx.addVideoChunk(c, m); }); }, error: function (e) { err = e; } });
+        ve = new VideoEncoder({ output: function (c, m) { (show ? [videoMuxer] : muxers).forEach(function (mx) { mx.addVideoChunk(c, m); }); }, error: function (e) { err = e; } });
         ve.configure(vcfg);
         cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(v.W, v.H) : Object.assign(document.createElement('canvas'), { width: v.W, height: v.H });
         g = cv.getContext('2d');
@@ -15957,14 +16167,26 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       var convs = pls.map(function () { return convFor(speed); });
       var outPos = pls.map(function () { return 0; });
       var N = Math.round(len * SR), block = 10 * SR, f = 0, frames = Math.ceil(outLen * v.fps), key = v.fps * 2;
-      var sendAudio = function (pi, got) {
-        var count = got.L.length;
-        if (!count) return;
+      var encodeChunk = function (pi, L, R) {
+        var count = L.length;
+        if (wav) { wavParts[pi].push(u8(E.interleave(E.toInt16(L), E.toInt16(R)))); sent[pi] += count; return; }
         var data = new Float32Array(count * 2);
-        data.set(got.L, 0); data.set(got.R, count);
-        var ad = new AudioData({ format: 'f32-planar', sampleRate: SR, numberOfFrames: count, numberOfChannels: 2, timestamp: Math.round(outPos[pi] / SR * 1e6), data: data });
+        data.set(L, 0); data.set(R, count);
+        var ad = new AudioData({ format: 'f32-planar', sampleRate: SR, numberOfFrames: count, numberOfChannels: 2, timestamp: Math.round(sent[pi] / SR * 1e6), data: data });
         aes[pi].encode(ad); ad.close();
+        sent[pi] += count;
+      };
+      // outPos counts every output sample, trimmed or not, because the video keeps pace with it.
+      var sendAudio = function (pi, got) {
+        var L = got.L, R = got.R, count = L.length;
+        if (!count) return;
         outPos[pi] += count;
+        if (skip[pi]) {
+          var cut = Math.min(skip[pi], count);
+          skip[pi] -= cut; L = L.subarray(cut); R = R.subarray(cut);
+          if (!L.length) return;
+        }
+        encodeChunk(pi, L, R);
       };
       var drawFramesUntil = async function (until) {
         for (; f < until; f++) {
@@ -15994,25 +16216,40 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
           sendAudio(pi, convs[pi].push(blk.L, blk.R));
         });
         if (withVideo) await drawFramesUntil(Math.min(frames, Math.ceil(outPos[0] / SR * v.fps)));
-        for (var ai2 = 0; ai2 < aes.length; ai2++) await ExportPace.untilRoom(aes[ai2], 4);
+        for (var ai2 = 0; ai2 < liveAes.length; ai2++) await ExportPace.untilRoom(liveAes[ai2], 4);
         if (err) throw err;
         progress((s + n) / N, outLen, withVideo ? 'Building the video' : 'Mixing');
         await ExportPace.yieldNow();
       }
-      convs.forEach(function (conv, pi) { sendAudio(pi, conv.finish()); });
+      convs.forEach(function (conv, pi) {
+        sendAudio(pi, conv.finish());
+        if (m4a && show.lead) encodeChunk(pi, new Float32Array(show.lead), new Float32Array(show.lead));
+      });
       if (withVideo) await drawFramesUntil(frames);
       if (err) throw err;
       if (ve) await ve.flush();
-      for (var ai = 0; ai < aes.length; ai++) await aes[ai].flush();
+      for (var ai = 0; ai < liveAes.length; ai++) await liveAes[ai].flush();
       if (err) throw err;
-      muxers.forEach(function (mx) { mx.finalize(); });
+      muxers.forEach(function (mx) { if (mx) mx.finalize(); });
+      if (videoMuxer) videoMuxer.finalize();
     } finally {
       if (bgp) bgp.close();
       Object.keys(clips).forEach(function (id) { clips[id].player.close(); });
       PicCache.pinned = [];
       blurBuf = {};
       try { if (ve && ve.state !== 'closed') ve.close(); } catch (e) { /* fine */ }
-      aes.forEach(function (ae) { try { if (ae.state !== 'closed') ae.close(); } catch (e) { /* fine */ } });
+      liveAes.forEach(function (ae) { try { if (ae.state !== 'closed') ae.close(); } catch (e) { /* fine */ } });
+    }
+    if (show) {
+      var sinkParts = function (sink) { return sink.parts.map(function (p) { return p.data; }); };
+      return {
+        video: { blob: videoSink.blob('video/mp4'), parts: sinkParts(videoSink), seconds: frames / v.fps },
+        audio: sinks.map(function (sink, pi) {
+          if (!wav) return { blob: sink.blob('audio/mp4'), parts: sinkParts(sink), ext: 'm4a', frames: sent[pi] };
+          var parts = [new Uint8Array(E.wavHeader(sent[pi]))].concat(wavParts[pi]);
+          return { blob: new Blob(parts, { type: 'audio/wav' }), parts: parts, ext: 'wav', frames: sent[pi] };
+        })
+      };
     }
     return sinks.map(function (sink) { return { blob: sink.blob(how.container === 'mp4' ? 'video/mp4' : 'video/webm'), ext: how.container }; });
   }
@@ -16035,6 +16272,76 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     try { await ensureSegmenter(); } catch (e) { throw new Error('background blur could not be loaded (check the internet connection)'); }
   }
   function setVocalExport(next) { mix.vocalExport = next; saveSoon(); }
+  var askResolve = null;
+  function askToContinue(title, text, yesLabel) {
+    return new Promise(function (resolve) {
+      if (askResolve) askResolve(false);
+      askResolve = resolve;
+      $('askTitle').textContent = title; $('askText').textContent = text; $('askYes').textContent = yesLabel;
+      var dlg = $('askDlg'); if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');
+    });
+  }
+  function answerAsk(yes) {
+    var resolve = askResolve;
+    askResolve = null;
+    closeDlg('askDlg');
+    if (resolve) resolve(yes);
+  }
+  (function () {
+    $('askYes').onclick = function () { answerAsk(true); };
+    $('askNo').onclick = function () { answerAsk(false); };
+    $('askDlg').addEventListener('close', function () { if (askResolve) answerAsk(false); });
+  })();
+  // The show package: one silent MP4 and the sound files, made in one pass so they all start together.
+  async function exportShow(base, len) {
+    var title = ShowPackage.titleFor(mix.name, ProjectSpeed.fileSuffix(mix.opts.speed, WS.id));
+    if (title === null) throw new Error('give the project a name first, because the show package needs a title');
+    var vst = VocalExport.clean(mix.vocalExport), audio = showAudio(), tp = showTracks(audio);
+    if (tp.warning && !(await askToContinue('Only one sound file', ShowPackage.warningText(tp.warning), 'Make the package'))) {
+      setExportTitle('stopped'); say('Nothing was exported.'); return;
+    }
+    var plans = tp.tracks.map(function (t) { return E.layout(Object.assign({}, mix, { items: VocalExport.forVersion(mix.items, t.version) }), metaMap()); });
+    if (plans.some(function (p) { return Math.abs(p.total - plan.total) > 0.001; })) throw new Error('the two versions came out different lengths');
+    var ways = (await videoPlans(videoShape())).filter(function (w) { return w.container === 'mp4'; });
+    if (!ways.length) throw new Error('this browser can’t make an MP4 video, which the show package needs (use Chrome or Edge)');
+    await loadExportFonts();
+    await loadExportBlur();
+    var lead = 0;
+    if (audio === 'm4a') { say('Checking M4A sound…'); lead = aacLead !== null ? aacLead : await measureAacLead(); }
+    var res = null;
+    for (var i = 0; i < ways.length; i++) {
+      try { res = await encodeMedia(plans, true, ways[i], len, { audio: audio, lead: lead }); break; }
+      catch (e) { if (i === ways.length - 1) throw e; say('Trying another way to build the video…'); }
+    }
+    say('Checking the files…');
+    var outLen = ProjectSpeed.outputLength(len, outFactor());
+    var files = [{ name: 'video.mp4', seconds: res.video.seconds }];
+    for (var ti = 0; ti < tp.tracks.length; ti++) {
+      var got = res.audio[ti], seconds;
+      if (audio === 'wav') seconds = got.frames / SR;
+      else {
+        try { seconds = (await Pcm.decode(await got.blob.arrayBuffer())).length / SR; }
+        catch (e) { throw new Error(tp.tracks[ti].file + ' could not be read back to check it (' + errText(e, 'unknown problem') + ')'); }
+      }
+      files.push({ name: tp.tracks[ti].file, seconds: seconds });
+    }
+    var chk = ShowPackage.lengthCheck(outLen, files, ShowPackage.tolerance(videoShape().fps));
+    if (!chk.ok && !(await askToContinue('The files are different lengths', ShowPackage.mismatchText(chk, audio), 'Save anyway'))) {
+      setExportTitle('stopped'); say('Nothing was saved.'); return;
+    }
+    var now = new Date();
+    var json = ShowPackage.manifest({ title: title, durationSeconds: ShowPackage.durationSeconds(outLen), tracks: tp.tracks, createdAt: now.toISOString().replace(/\.\d{3}Z$/, 'Z') });
+    var pieces = E.zipFiles([
+      { name: 'showsong.json', parts: [new TextEncoder().encode(JSON.stringify(json, null, 2))] },
+      { name: 'video.mp4', parts: res.video.parts }
+    ].concat(tp.tracks.map(function (t, k) { return { name: t.file, parts: res.audio[k].parts }; })));
+    ui.lastExport = { files: [{ base: base, ext: ShowPackage.EXT, blob: new Blob(pieces, { type: 'application/zip' }), parts: null }], video: true, show: true };
+    var made = ['vocals', 'music'].filter(function (v) { return tp.tracks.some(function (t) { return t.version === v; }); });
+    setVocalExport(VocalExport.withExport(vst, made, ymd(now), pad(now.getHours()) + ':' + pad(now.getMinutes()), 'show'));
+    renderExportNote();
+    setExportTitle('done');
+    await deliver();
+  }
   function setExportName(n) {
     if (n) mix.exportName = n; else delete mix.exportName;
     ui.fileTyped = null; ui.fileKey = null;
@@ -16054,45 +16361,48 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     } catch (e) { releaseKeep = null; }
     try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) { lock = null; }
     try {
-      var vst = VocalExport.clean(mix.vocalExport);
-      var useVersions = WS.id === 'karaoke' && VocalExport.check(mix.items).available;
-      var versions = useVersions ? VocalExport.versionsFor(vst.pick) : [null];
-      var outs = versions.map(function (v) {
-        return { version: v, base: v ? VocalExport.fileBase(base, v) : base,
-          plan: v ? E.layout(Object.assign({}, mix, { items: VocalExport.forVersion(mix.items, v) }), metaMap()) : pl };
-      });
-      if (outs.some(function (o) { return Math.abs(o.plan.total - pl.total) > 0.001; })) throw new Error('the two versions came out different lengths');
-      var res = [];
-      if (fmtNow === 'video' || fmtNow === 'webm') {
-        var withVideo = fmtNow === 'video', ways = withVideo ? await videoPlans(videoShape()) : [{ container: 'webm', acodec: 'opus', amux: 'A_OPUS' }];
-        if (!ways.length) throw new Error('this browser cannot make video files');
-        if (withVideo) await loadExportFonts();
-        if (withVideo) await loadExportBlur();
-        for (var i = 0; i < ways.length; i++) {
-          try { res = await encodeMedia(outs.map(function (o) { return o.plan; }), withVideo, ways[i], len); break; }
-          catch (e) { if (i === ways.length - 1) throw e; say('Trying another way to build the video…'); }
+      if (showPick()) await exportShow(base, len);
+      else {
+        var vst = VocalExport.clean(mix.vocalExport);
+        var useVersions = WS.id === 'karaoke' && VocalExport.check(mix.items).available;
+        var versions = useVersions ? VocalExport.versionsFor(vst.pick) : [null];
+        var outs = versions.map(function (v) {
+          return { version: v, base: v ? VocalExport.fileBase(base, v) : base,
+            plan: v ? E.layout(Object.assign({}, mix, { items: VocalExport.forVersion(mix.items, v) }), metaMap()) : pl };
+        });
+        if (outs.some(function (o) { return Math.abs(o.plan.total - pl.total) > 0.001; })) throw new Error('the two versions came out different lengths');
+        var res = [];
+        if (fmtNow === 'video' || fmtNow === 'webm') {
+          var withVideo = fmtNow === 'video', ways = withVideo ? await videoPlans(videoShape()) : [{ container: 'webm', acodec: 'opus', amux: 'A_OPUS' }];
+          if (!ways.length) throw new Error('this browser cannot make video files');
+          if (withVideo) await loadExportFonts();
+          if (withVideo) await loadExportBlur();
+          for (var i = 0; i < ways.length; i++) {
+            try { res = await encodeMedia(outs.map(function (o) { return o.plan; }), withVideo, ways[i], len); break; }
+            catch (e) { if (i === ways.length - 1) throw e; say('Trying another way to build the video…'); }
+          }
+        } else {
+          for (var oi = 0; oi < outs.length; oi++) {
+            var verb = outs.length > 1 ? 'Mixing ' + VocalExport.label(outs[oi].version) : 'Mixing';
+            res.push(await encodeAudioFile(outs[oi].plan, fmtNow, len, verb));
+          }
         }
-      } else {
-        for (var oi = 0; oi < outs.length; oi++) {
-          var verb = outs.length > 1 ? 'Mixing ' + VocalExport.label(outs[oi].version) : 'Mixing';
-          res.push(await encodeAudioFile(outs[oi].plan, fmtNow, len, verb));
+        ui.lastExport = { files: outs.map(function (o, i) { return { base: o.base, ext: res[i].ext, blob: res[i].blob, parts: res[i].parts }; }), video: fmtNow === 'video' };
+        if (useVersions) {
+          var now = new Date();
+          setVocalExport(VocalExport.withExport(vst, versions, ymd(now), pad(now.getHours()) + ':' + pad(now.getMinutes())));
+          renderExportNote();
         }
+        if ($('markUsed').checked && $('usedDate').value) {
+          markUsed(pl, $('usedDate').value);
+          var end = exportLen(), ranges = mix.texts.filter(function (tx) { return tx.passage && !tx.hidden && txSpan(tx).start < end; }).map(passageRange).filter(Boolean);
+          scrUses = ScriptureCollection.recordUses(scrUses, ranges, $('usedDate').value, mix.name || '');
+          saveUses();
+          renderLibrary(); renderCollection();
+        }
+        setExportTitle('done');
+        await deliver();
       }
-      ui.lastExport = { files: outs.map(function (o, i) { return { base: o.base, ext: res[i].ext, blob: res[i].blob, parts: res[i].parts }; }), video: fmtNow === 'video' };
-      if (useVersions) {
-        var now = new Date();
-        setVocalExport(VocalExport.withExport(vst, versions, ymd(now), pad(now.getHours()) + ':' + pad(now.getMinutes())));
-        renderExportNote();
-      }
-      if ($('markUsed').checked && $('usedDate').value) {
-        markUsed(pl, $('usedDate').value);
-        var end = exportLen(), ranges = mix.texts.filter(function (tx) { return tx.passage && !tx.hidden && txSpan(tx).start < end; }).map(passageRange).filter(Boolean);
-        scrUses = ScriptureCollection.recordUses(scrUses, ranges, $('usedDate').value, mix.name || '');
-        saveUses();
-        renderLibrary(); renderCollection();
-      }
-      setExportTitle('done');
-      await deliver();
     } catch (err) {
       setExportTitle('stopped');
       say('The export stopped: ' + (err && err.message ? err.message : 'something went wrong') + '. Nothing was saved.', true);
@@ -16110,7 +16420,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   async function deliver() {
     var x = ui.lastExport;
     if (!x) return;
-    var files = x.files, one = files.length === 1, direct = files[0].ext === 'webm' || files[0].ext === 'mp4';
+    var files = x.files, one = files.length === 1, direct = files[0].ext === 'webm' || files[0].ext === 'mp4' || files[0].ext === ShowPackage.EXT;
+    var showNext = ' Copy it to both show laptops and open it in ShowRunner.';
     function fileName(f) { return f.base + '.' + f.ext; }
     function saveName(f) { return direct ? fileName(f) : f.base + '.zip'; }
     if (!window.claude) { // opened as a plain file: the browser saves it directly
@@ -16118,7 +16429,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
         if (i) await sleep(400);
         downloadNow(files[i].blob, fileName(files[i]));
       }
-      say(one ? 'Saved ' + fileName(files[0]) + ' to your downloads folder. Point the OBS Media Source at it.'
+      say(x.show ? 'Saved ' + fileName(files[0]) + ' to your downloads folder.' + showNext
+        : one ? 'Saved ' + fileName(files[0]) + ' to your downloads folder. Point the OBS Media Source at it.'
         : 'Saved ' + files.map(fileName).join(' and ') + ' to your downloads folder. If Chrome asks about downloading several files, choose Allow.');
       $('saveAgain').hidden = false;
       return;
@@ -16140,7 +16452,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
         saved.push(saveName(files[k]));
       }
       var f = files[0];
-      if (one) say(direct ? 'Saved ' + fileName(f) + '. Point the OBS Media Source at it.' + (mix.opts.bg === 'green' && x.video ? ' Add a Chroma Key filter to it and place it above your graphic.' : '') : 'Saved ' + f.base + '.zip. Unzip it, then point the OBS Media Source at ' + fileName(f) + ' inside.');
+      if (x.show) say('Saved ' + fileName(f) + '.' + showNext);
+      else if (one) say(direct ? 'Saved ' + fileName(f) + '. Point the OBS Media Source at it.' + (mix.opts.bg === 'green' && x.video ? ' Add a Chroma Key filter to it and place it above your graphic.' : '') : 'Saved ' + f.base + '.zip. Unzip it, then point the OBS Media Source at ' + fileName(f) + ' inside.');
       else say('Saved ' + saved.join(' and ') + '.' + (direct ? ' Point the OBS Media Source at the one you want.' : ' Unzip them, then point the OBS Media Source at the file inside the one you want.'));
       $('saveAgain').hidden = false;
     } catch (err) {
@@ -18074,7 +18387,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     $('outKey').onchange = function () { setProjectSpeed(Object.assign({}, mix.opts.speed, { semis: parseInt(this.value, 10) })); };
     ['keepPitch', 'letPitch'].forEach(function (id) { $(id).onchange = function () { setProjectSpeed(Object.assign({}, mix.opts.speed, { keepPitch: id === 'keepPitch' })); }; });
     ['projSpeedPill', 'projSpeedPillHead'].forEach(function (id) { $(id).onclick = openProjectSpeed; });
-    ['vexpBoth', 'vexpVocals', 'vexpMusic'].forEach(function (id) { $(id).onchange = function () { setVocalExport(VocalExport.withPick(VocalExport.clean(mix.vocalExport), this.value)); ui.lastExport = null; $('saveAgain').hidden = true; renderExportNote(); }; });
+    ['showAudioM4a', 'showAudioWav'].forEach(function (id) { $(id).onchange = function () { ui.showAudio = this.value; lsSet('hp.showAudio', ui.showAudio); ui.lastExport = null; $('saveAgain').hidden = true; renderExportNote(); }; });
+    ['vexpBoth', 'vexpVocals', 'vexpMusic', 'vexpShow'].forEach(function (id) { $(id).onchange = function () { setVocalExport(VocalExport.withPick(VocalExport.clean(mix.vocalExport), this.value)); ui.lastExport = null; $('saveAgain').hidden = true; renderExportNote(); }; });
     $('exportBtn').onclick = exportMix;
     $('saveAgain').onclick = deliver;
     $('usedDate').addEventListener('change', function () {
@@ -19139,6 +19453,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     loadUserFontsQuietly();
     var f = lsGet('hp.format'); ui.format = ['mp3', 'wav', 'webm', 'video'].indexOf(f) >= 0 ? f : 'mp3';
     ui.vidSize = lsGet('hp.vidSize') === 1080 ? 1080 : 720;
+    ui.showAudio = lsGet('hp.showAudio') === 'wav' ? 'wav' : 'm4a';
+    ui.m4aOk = null;
     ui.expLen = ProjectLength.exportChoice(lsGet('hp.expLen'), WS.id);
     var lv = lsGet('hp.libview'); if (lv) { ui.show = lv.show || 'all'; ui.sort = lv.sort || 'name'; }
     $('usedDate').value = nextSunday();
@@ -19150,6 +19466,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     if (allFolders().indexOf(ui.folder) < 0) ui.folder = '';
     changed();
     resetHistory();
+    if (WS.id === 'karaoke') checkM4a();
     var th = lsGet('hp.tlHeight'); if (th) tlHeight(th);
     restoreLayout();
     Store.open().then(function (ok) {

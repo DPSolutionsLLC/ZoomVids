@@ -70,6 +70,11 @@ test('safe removes the extension and bad characters, and turns null into an empt
   assert.equal(ExportName.safe(null), '');
 });
 
+test('safe removes the show package and M4A extensions', () => {
+  assert.equal(ExportName.safe('Song.showsong'), 'Song');
+  assert.equal(ExportName.safe('Song.m4a'), 'Song');
+});
+
 test('fallback names each workspace', () => {
   assert.equal(ExportName.fallback('karaoke'), 'karaoke');
   assert.equal(ExportName.fallback('hymn'), 'sacrament');
