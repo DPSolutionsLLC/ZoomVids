@@ -117,11 +117,16 @@ test('title shows done and stopped, and the plain name otherwise', () => {
   assert.equal(ExportPace.title('something else', 'Karaoke'), 'Karaoke');
 });
 
-test('the export loops pause without timers', () => {
+test('title shows a stuck export', () => {
+  assert.equal(ExportPace.title('stuck', 'Karaoke'), '⚠ Export stuck · Karaoke');
+});
+
+test('the export loops pause without timers and check for Stop', () => {
   const page = readPage();
   for (const header of ['  async function encodeAudioFile', '  async function encodeMedia']) {
     const source = functionSource(page, header);
     assert.ok(source.length > 200, header + ' was not cut out of the page');
     assert.ok(!source.includes('sleep('), header + ' still calls sleep(');
+    assert.ok(source.includes('ExportWatch.check('), header + ' never checks for Stop');
   }
 });

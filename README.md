@@ -369,7 +369,11 @@ Press **Choose a stretch** in the Scripture collection, then click a gap between
 
 **Exporting.** With video clips or moving pictures, the video is built at 30 frames a second, so it takes longer: 10 minutes or more for a full mix. Videos with a removed background color take a little longer to export, and videos with background blur take longer still. You can switch to another tab or program while an export builds; it keeps going at full speed. The tab title shows the percent done, then "✓ Export done" (or "✕ Export stopped"). If Chrome's Memory Saver is on, add the site under Settings → Performance → "Always keep these sites active" so Chrome never unloads the tab mid-export.
 
-**Large videos.** A clip's sound is read from the whole file the first time you use it, so a smaller download (720p or 360p) is quicker and uses less memory than 1080p. The picture is read a little at a time. Some downloads use a "streaming" MP4 format the app can't read; it says so, and a regular MP4 download works. If a video or picture can't be read, its row says why, and an export stops with the reason instead of leaving it out.
+**Stopping an export.** Every export (audio, video or show package) has a **Stop** button next to **Export the mix** while it runs. Stop ends it within about a second, saves nothing and says "Export stopped. Nothing was saved."; you can export again right away. If an export makes no progress for a minute, the message changes to "The export seems stuck at: …" with the last step, and the tab title shows "⚠ Export stuck". Press **Stop**, then try again. Both clear by themselves if the export starts moving again. A question the export asks you (such as "The files are different lengths") or an open save window never counts as stuck.
+
+**Video formats.** Any MP4 or MOV works, including the "streaming" MP4s that screen recorders, capture apps and some download sites make. WebM works too (VP8, VP9 and AV1). If a video's picture can't be shown, its clip on the timeline gets a red ⚠ (hover it for the reason), the preview shows a dark box with the reason, and an export stops with the reason instead of leaving it out.
+
+**Large videos.** A clip's sound is read from the whole file the first time you use it, so a smaller download (720p or 360p) is quicker and uses less memory than 1080p. The picture is read a little at a time. If a video or picture can't be read, its row says why too.
 
 ### Animations (karaoke)
 

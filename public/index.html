@@ -104,6 +104,8 @@ label { display: inline-flex; align-items: center; gap: 6px; }
 .tl .clip.muted canvas { opacity: 0.12; }
 .tl .clip .mutemark { position: relative; display: inline-flex; align-items: center; gap: 2px; margin-right: 4px; font-style: normal; font-size: 10px; vertical-align: middle; }
 .tl .clip .mutemark svg { width: 11px; height: 11px; fill: currentColor; }
+.tl .clip .vidwarn { position: relative; margin-right: 4px; padding: 0 3px; border-radius: 2px; background: var(--bad); color: #fff; font-style: normal; font-size: 10px; cursor: help; }
+.tl .clip.vbad { outline: 2px solid var(--bad); outline-offset: -2px; }
 .tl .clip.voice.muted { opacity: 0.6; }
 .tl .clip.textc { background: var(--msg); color: var(--bg); height: 18px; line-height: 18px; border-radius: 3px; padding: 0 10px 0 10px; font-weight: 600; }
 .tl .clip.textc.sel { background: var(--sel); color: #1A1406; }
@@ -1140,6 +1142,7 @@ html:not([data-workspace="karaoke"]) [data-karaoke-only] { display: none !import
             <label for="fileName" class="visually-hidden">File name</label>
             <input type="text" id="fileName" style="width:240px">
             <button class="btn primary" id="exportBtn">Export the mix</button>
+            <button class="btn" id="exportStop" hidden>Stop</button>
             <button class="btn" id="saveAgain" hidden>Save the file</button>
           </div>
           <div class="btnrow" id="fileRememberRow" hidden>
@@ -1834,9 +1837,245 @@ var ExportPace = (function () {
     if (state === 'progress') return Math.min(99, Math.max(0, Math.floor(fraction * 100))) + '% · Exporting · ' + base;
     if (state === 'done') return '✓ Export done · ' + base;
     if (state === 'stopped') return '✕ Export stopped · ' + base;
+    if (state === 'stuck') return '⚠ Export stuck · ' + base;
     return base;
   }
   return { yieldNow: yieldNow, untilRoom: untilRoom, title: title };
+})();
+
+
+/* One export run: the Stop button's signal and the "seems stuck" check. Pure. */
+var ExportWatch = (function () {
+  var STUCK_AFTER = 60000;
+  function create(now) { return { stopped: false, paused: 0, lastBeat: now, stage: '', stuckShown: false, onStop: [], codecs: [] }; }
+  function beat(run, now, stage) {
+    run.lastBeat = now;
+    if (typeof stage === 'string' && stage) run.stage = stage;
+    run.stuckShown = false;
+  }
+  function pause(run) { run.paused++; }
+  function resume(run, now) { run.paused = Math.max(0, run.paused - 1); run.lastBeat = now; }
+  function isStuck(run, now) { return !run.stopped && run.paused === 0 && now - run.lastBeat >= STUCK_AFTER; }
+  function stuckText(stage) {
+    var s = String(stage || '').replace(/…$/, '').trim();
+    return s ? 'The export seems stuck at: ' + s + '. Press Stop, then try again.' : 'The export seems stuck. Press Stop, then try again.';
+  }
+  function stopError() { var e = new Error('stopped'); e.code = 'stopped'; return e; }
+  function isStop(err) { return !!(err && err.code === 'stopped'); }
+  function stop(run) {
+    if (run.stopped) return;
+    run.stopped = true;
+    var list = run.onStop;
+    run.onStop = [];
+    list.forEach(function (fn) { fn(); });
+  }
+  function check(run) { if (run && run.stopped) throw stopError(); }
+  // Settles with the job, or rejects as soon as Stop is pressed, even if the job never settles.
+  function race(promise, run) {
+    return new Promise(function (resolve, reject) {
+      if (run.stopped) { reject(stopError()); return; }
+      run.onStop.push(function () { reject(stopError()); });
+      promise.then(resolve, reject);
+    });
+  }
+  return { STUCK_AFTER: STUCK_AFTER, create: create, beat: beat, pause: pause, resume: resume, isStuck: isStuck, stuckText: stuckText,
+    stop: stop, stopError: stopError, isStop: isStop, check: check, race: race };
+})();
+
+
+/* The frame list of a WebM video, read from its bytes a chunk at a time.
+   Only element headers are kept; the video data is skipped by size. Pure. */
+var WebmIndex = (function () {
+  var SEGMENT = '18538067', INFO = '1549a966', TRACKS = '1654ae6b', CLUSTER = '1f43b675', TIMESTAMP = 'e7';
+  var SIMPLE = 'a3', GROUP = 'a0', BLOCK = 'a1', BLOCK_DUR = '9b', REF = 'fb';
+  var LEVEL1 = [CLUSTER, '1c53bb6b', '1254c367', '1043a770', '1941a469', '114d9b74', INFO, TRACKS];
+  var WHOLE = [INFO, TRACKS, TIMESTAMP, BLOCK_DUR, REF];
+  var BLOCK_HEAD = 12, MAX_WHOLE = 4e6;
+
+  function hex2(b) { return (b < 16 ? '0' : '') + b.toString(16); }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function lengthOf(first, max) { for (var n = 1; n <= max; n++) if (first & (0x80 >> (n - 1))) return n; return 0; }
+  function readId(bytes, pos) {
+    if (pos >= bytes.length) return null;
+    var len = lengthOf(bytes[pos], 4);
+    if (!len) throw new Error('not a WebM element');
+    if (pos + len > bytes.length) return null;
+    var id = '';
+    for (var i = 0; i < len; i++) id += hex2(bytes[pos + i]);
+    return { id: id, len: len };
+  }
+  function readSize(bytes, pos) {
+    if (pos >= bytes.length) return null;
+    var len = lengthOf(bytes[pos], 8);
+    if (!len) throw new Error('not a WebM element size');
+    if (pos + len > bytes.length) return null;
+    var mask = 0xff >> len, size = bytes[pos] & mask, unknown = size === mask;
+    for (var i = 1; i < len; i++) { size = size * 256 + bytes[pos + i]; if (bytes[pos + i] !== 0xff) unknown = false; }
+    return { size: size, len: len, unknown: unknown };
+  }
+  function uint(bytes) { var v = 0; for (var i = 0; i < bytes.length; i++) v = v * 256 + bytes[i]; return v; }
+  function text(bytes) { var s = ''; for (var i = 0; i < bytes.length && bytes[i]; i++) s += String.fromCharCode(bytes[i]); return s; }
+  function eachChild(body, fn) {
+    var pos = 0;
+    while (pos < body.length) {
+      var idr = readId(body, pos), sz = idr && readSize(body, pos + idr.len);
+      if (!sz || sz.unknown) return;
+      var start = pos + idr.len + sz.len, end = start + sz.size;
+      if (end > body.length) return;
+      fn(idr.id, body.subarray(start, end));
+      pos = end;
+    }
+  }
+  function videoTrack(tracks) {
+    var found = null;
+    eachChild(tracks, function (id, entry) {
+      if (found || id !== 'ae') return;
+      var t = { number: 0, codecId: '', codecPrivate: null, width: 0, height: 0, defaultDuration: 0 }, type = 0;
+      eachChild(entry, function (cid, b) {
+        if (cid === 'd7') t.number = uint(b);
+        else if (cid === '83') type = uint(b);
+        else if (cid === '86') t.codecId = text(b);
+        else if (cid === '63a2') t.codecPrivate = b.slice();
+        else if (cid === '23e383') t.defaultDuration = uint(b);
+        else if (cid === 'e0') eachChild(b, function (vid, vb) { if (vid === 'b0') t.width = uint(vb); else if (vid === 'ba') t.height = uint(vb); });
+      });
+      if (type === 1) found = t;
+    });
+    return found;
+  }
+
+  function createScanner() {
+    var buf = new Uint8Array(0), bufStart = 0, at = 0, nextOffset = 0, skip = 0, need = 0, broken = false;
+    var stack = [], clusterTs = 0, group = null;
+    var res = { timestampScale: 1000000, track: null, samples: [], firstFrameByte: null, laced: false };
+
+    function closeGroup() {
+      var s = group && group.sample;
+      if (s) {
+        s.key = !group.hasRef;
+        if (group.dur !== null) s.blockDur = group.dur;
+        if (s.key && res.firstFrameByte === null) res.firstFrameByte = group.byte;
+      }
+      group = null;
+    }
+    function closeEnded(pos) {
+      while (stack.length && stack[stack.length - 1].end <= pos) if (stack.pop().id === GROUP) closeGroup();
+    }
+    function whole(id, body) {
+      if (id === INFO) eachChild(body, function (cid, b) { if (cid === '2ad7b1') res.timestampScale = uint(b) || 1000000; });
+      else if (id === TRACKS) { if (!res.track) res.track = videoTrack(body); }
+      else if (id === TIMESTAMP) clusterTs = uint(body);
+      else if (id === BLOCK_DUR) { if (group) group.dur = uint(body); }
+      else if (id === REF) { if (group) group.hasRef = true; }
+    }
+    function block(id, head, bodyAt, size) {
+      var tn = readSize(head, 0);
+      if (!tn || !res.track || tn.size !== res.track.number) return;
+      var h = tn.len + 3;
+      if (head.length < h) return;
+      var rel = (head[tn.len] << 8) | head[tn.len + 1], flags = head[tn.len + 2];
+      if (rel & 0x8000) rel -= 0x10000;
+      if (flags & 0x06) res.laced = true;
+      var sample = { offset: bodyAt + h, size: size - h, ts: Math.round((clusterTs + rel) * res.timestampScale / 1000), dur: 0, key: false };
+      var byte = head.length > h ? head[h] : null;
+      res.samples.push(sample);
+      if (id === SIMPLE) {
+        sample.key = !!(flags & 0x80);
+        if (sample.key && res.firstFrameByte === null) res.firstFrameByte = byte;
+      } else if (group) { group.sample = sample; group.byte = byte; }
+    }
+    function skipBody(n) {
+      var have = buf.length - at;
+      if (n <= have) at += n;
+      else { skip = n - have; at = buf.length; }
+    }
+    function parse() {
+      while (!broken && !skip) {
+        var pos = bufStart + at, idr, sz;
+        closeEnded(pos);
+        try { idr = readId(buf, at); sz = idr && readSize(buf, at + idr.len); } catch (e) { broken = true; return; }
+        if (!sz) { need = 0; return; }
+        var id = idr.id, hdr = idr.len + sz.len, top = stack[stack.length - 1], bodyAt = pos + hdr;
+        if (top && top.unknown && top.id === CLUSTER && LEVEL1.indexOf(id) >= 0) { stack.pop(); continue; }
+        if (id === SEGMENT || id === CLUSTER || id === GROUP) {
+          if (sz.unknown && id === GROUP) { broken = true; return; }
+          if (id === CLUSTER) clusterTs = 0;
+          if (id === GROUP) group = { sample: null, hasRef: false, dur: null, byte: null };
+          stack.push({ id: id, unknown: sz.unknown, end: sz.unknown ? Infinity : bodyAt + sz.size });
+          at += hdr; need = 0;
+          continue;
+        }
+        if (sz.unknown) { broken = true; return; }
+        if (WHOLE.indexOf(id) >= 0 && sz.size <= MAX_WHOLE) {
+          if (buf.length - at < hdr + sz.size) { need = hdr + sz.size; return; }
+          try { whole(id, buf.subarray(at + hdr, at + hdr + sz.size)); } catch (e) { broken = true; return; }
+          at += hdr + sz.size; need = 0;
+          continue;
+        }
+        if (id === SIMPLE || id === BLOCK) {
+          var want = Math.min(sz.size, BLOCK_HEAD);
+          if (buf.length - at < hdr + want) { need = hdr + want; return; }
+          try { block(id, buf.subarray(at + hdr, at + hdr + want), bodyAt, sz.size); } catch (e) { broken = true; return; }
+        }
+        need = 0;
+        skipBody(hdr + sz.size);
+      }
+    }
+    return {
+      push: function (bytes, fileOffset) {
+        if (fileOffset !== nextOffset) throw new Error('WebM chunks must be read in order');
+        nextOffset = fileOffset + bytes.length;
+        if (broken) return;
+        var start = 0;
+        if (skip) { start = Math.min(skip, bytes.length); skip -= start; }
+        var rest = bytes.subarray(start);
+        if (at < buf.length) {
+          var left = buf.subarray(at), joined = new Uint8Array(left.length + rest.length);
+          joined.set(left); joined.set(rest, left.length);
+          buf = joined; bufStart += at;
+        } else { buf = rest; bufStart = fileOffset + start; }
+        at = 0;
+        parse();
+      },
+      needsBody: function () { return need; },
+      result: function () {
+        if (group) closeGroup();
+        var list = res.samples, n = list.length, total = 0, track = res.track;
+        var samples = list.map(function (s) { return { offset: s.offset, size: s.size, ts: s.ts, dur: 0, key: s.key }; });
+        for (var i = 0; i < n - 1; i++) { samples[i].dur = Math.max(0, samples[i + 1].ts - samples[i].ts); total += samples[i].dur; }
+        if (n) {
+          var last = list[n - 1];
+          samples[n - 1].dur = last.blockDur != null ? Math.round(last.blockDur * res.timestampScale / 1000)
+            : track && track.defaultDuration ? Math.round(track.defaultDuration / 1000)
+            : n > 1 ? Math.round(total / (n - 1)) : 33333;
+        }
+        return { timestampScale: res.timestampScale, track: track, samples: samples, firstFrameByte: res.firstFrameByte, laced: res.laced, broken: broken };
+      }
+    };
+  }
+
+  // The VideoDecoder codec string (and description) for a WebM video track, or null.
+  function codecConfig(track, firstFrameByte) {
+    var cp = track.codecPrivate;
+    if (track.codecId === 'V_VP8') return { codec: 'vp8' };
+    if (track.codecId === 'V_VP9') {
+      var b = firstFrameByte || 0, profile = ((b >> 5) & 1) | (((b >> 4) & 1) << 1);
+      return { codec: 'vp09.0' + profile + '.10.' + (profile >= 2 ? '10' : '08') };
+    }
+    if (track.codecId === 'V_AV1') {
+      if (!cp || cp.length < 4) return { codec: 'av01.0.08M.08' };
+      var level = cp[1] & 31, tier = cp[2] >> 7, high = (cp[2] >> 6) & 1, twelve = (cp[2] >> 5) & 1;
+      var depth = high ? (twelve ? 12 : 10) : 8;
+      return { codec: 'av01.' + (cp[1] >> 5) + '.' + pad2(level) + (tier ? 'H' : 'M') + '.' + pad2(depth), description: cp };
+    }
+    if (track.codecId === 'V_MPEG4/ISO/AVC') {
+      if (!cp || cp.length < 4) return null;
+      return { codec: 'avc1.' + hex2(cp[1]) + hex2(cp[2]) + hex2(cp[3]), description: cp };
+    }
+    return null;
+  }
+
+  return { readId: readId, readSize: readSize, createScanner: createScanner, codecConfig: codecConfig };
 })();
 
 
@@ -1904,7 +2143,15 @@ var Media = (function () {
 
   // Hands out the frame showing at any time in the loop. Asking for times
   // in order is fast; going backward restarts from the nearest key frame.
-  function Player(src) { this.src = src; this.dec = null; this.queue = []; this.cur = null; this.next = 0; this.ended = false; this.lastUs = -1; this.err = null; this.wake = null; }
+  function Player(src) { this.src = src; this.dec = null; this.queue = []; this.cur = null; this.next = 0; this.ended = false; this.flushing = null; this.lastUs = -1; this.err = null; this.wake = null; }
+  // The decoder hands back its last frames only once older ones are closed, so the
+  // flush is started and not awaited: the loop keeps taking frames while it runs.
+  function startFlush(p) {
+    if (p.flushing) return;
+    var dec = p.dec;
+    function settle() { if (p.dec === dec) p.ended = true; if (p.wake) p.wake(); }
+    p.flushing = dec.flush().then(settle, settle);
+  }
   Player.prototype.reset = function (us) {
     var self = this, S = this.src.samples;
     // keep showing the current frame until the new position's first frame
@@ -1918,6 +2165,7 @@ var Media = (function () {
       error: function (e) { self.err = e; if (self.wake) self.wake(); }
     });
     this.dec.configure(this.src.cfg);
+    this.flushing = null;
     var k = 0;
     for (var i = 0; i < S.length; i++) if (S[i].key && S[i].ts <= us) k = i;
     this.next = k; this.ended = false;
@@ -1930,6 +2178,7 @@ var Media = (function () {
   Player.prototype.close = function () {
     this.closeFrames();
     if (this.dec) { try { this.dec.close(); } catch (e) { /* fine */ } this.dec = null; }
+    this.flushing = null;
   };
   Player.prototype.frameAt = async function (t) {
     var dur = this.src.duration, us = Math.max(0, (t % dur) * 1e6), S = this.src.samples, self = this;
@@ -1948,9 +2197,7 @@ var Media = (function () {
           this.dec.decode(new EncodedVideoChunk({ type: s.key ? 'key' : 'delta', timestamp: s.ts, duration: s.dur, data: s.data }));
         }
       } else if (!this.ended) {
-        await this.dec.flush();
-        this.ended = true;
-        continue;
+        startFlush(this);
       } else break;
       await new Promise(function (r) { self.wake = r; if (self.dec && 'ondequeue' in self.dec) self.dec.addEventListener('dequeue', r, { once: true }); setTimeout(r, 4); });
       this.wake = null;
@@ -1959,9 +2206,11 @@ var Media = (function () {
   };
 
   /* ---------- video clips: read only the index, then frames on demand ---------- */
-  var NOT_MP4 = 'That video is not an MP4 this page can read. Save or download it as a regular MP4.';
-  var FRAGMENTED = 'This video is saved in a streaming format this page can’t read. Save or download it as a regular MP4.';
-  var TOP_BOXES = ['ftyp', 'moov', 'mdat', 'free', 'skip', 'wide', 'pnot', 'uuid'];
+  var NOT_MP4 = 'That video is not an MP4 or WebM this page can read. Save or download it as a regular MP4.';
+  var NO_INDEX = 'That video file seems unfinished: its index is missing. Save or download it again.';
+  var NO_VIDEO = 'That file has no video in it.';
+  var TOP_BOXES = ['ftyp', 'styp', 'moov', 'mdat', 'free', 'skip', 'wide', 'pnot', 'uuid'];
+  var WEBM_SLICE = 8e6;
   function boxHeader(bytes, pos) {
     pos = pos || 0;
     if (!bytes || bytes.length - pos < 8) return null;
@@ -1974,6 +2223,7 @@ var Media = (function () {
     return { type: type, size: size, header: 8 };
   }
   // Byte ranges of the ftyp and moov boxes, found by reading 16 bytes per box.
+  // `next` is where the boxes after moov start (the fragments of a streaming MP4).
   async function findMoov(blob) {
     var pos = 0, total = blob.size, found = {};
     while (pos + 8 <= total) {
@@ -1982,19 +2232,133 @@ var Media = (function () {
       if (pos === 0 && TOP_BOXES.indexOf(h.type) < 0) throw new Error(NOT_MP4);
       var size = h.size === 0 ? total - pos : h.size;
       if (size < h.header) throw new Error(NOT_MP4);
-      if (h.type === 'moof') throw new Error(FRAGMENTED);
       if (h.type === 'ftyp' || h.type === 'moov') found[h.type] = { start: pos, end: Math.min(total, pos + size) };
-      if (h.type === 'moov') return found;
+      if (h.type === 'moov') { found.next = pos + size; return found; }
       pos += size;
     }
-    throw new Error(FRAGMENTED);
+    throw new Error(NO_INDEX);
+  }
+  // Byte ranges of every moof box from `pos` on. Only box headers are read, never the video data.
+  // A broken box ends the walk; the fragments before it still play.
+  async function findFragments(blob, pos) {
+    var total = blob.size, list = [];
+    for (var n = 1; pos + 8 <= total; n++) {
+      var h = boxHeader(new Uint8Array(await blob.slice(pos, pos + 16).arrayBuffer()), 0);
+      if (!h) break;
+      var size = h.size === 0 ? total - pos : h.size;
+      if (size < h.header) break;
+      if (h.type === 'moof' && pos + size <= total) list.push({ start: pos, end: pos + size });
+      pos += size;
+      if (n % 200 === 0) await ExportPace.yieldNow();
+    }
+    return list;
+  }
+  // The child boxes of one type between `from` and `to`: { start, body, end } each.
+  function childBoxes(bytes, from, to, type) {
+    var out = [];
+    for (var pos = from; pos + 8 <= to;) {
+      var h = boxHeader(bytes, pos);
+      if (!h) break;
+      var size = h.size === 0 ? to - pos : h.size;
+      if (size < h.header || pos + size > to) break;
+      if (h.type === type) out.push({ start: pos, body: pos + h.header, end: pos + size });
+      pos += size;
+    }
+    return out;
+  }
+  function boxEnd(bytes) { var h = boxHeader(bytes, 0); return h ? { body: h.header, end: Math.min(bytes.length, h.size || bytes.length) } : null; }
+  // Per-track sample defaults from moov → mvex → trex, keyed by track id.
+  function readTrex(moov) {
+    var out = {}, top = boxEnd(moov);
+    if (!top) return out;
+    var mvex = childBoxes(moov, top.body, top.end, 'mvex')[0];
+    if (!mvex) return out;
+    childBoxes(moov, mvex.body, mvex.end, 'trex').forEach(function (b) {
+      if (b.end - b.body < 24) return;
+      var v = new DataView(moov.buffer, moov.byteOffset + b.body, 24);
+      out[v.getUint32(4)] = { dur: v.getUint32(12), size: v.getUint32(16), flags: v.getUint32(20) };
+    });
+    return out;
+  }
+  function hasFragments(moov) { var top = boxEnd(moov); return !!top && childBoxes(moov, top.body, top.end, 'mvex').length > 0; }
+  // The samples of one track in one moof, in decode order, times in track ticks.
+  // `fromDts` is used when the fragment has no tfdt box. Entries that run past
+  // their box are left out, so a damaged fragment never reads outside its bytes.
+  function fragmentSamples(moof, moofStart, trackId, trex, fromDts) {
+    var out = [], top = boxEnd(moof), dts = fromDts || 0;
+    if (!top) return out;
+    var view = new DataView(moof.buffer, moof.byteOffset, moof.length);
+    function u64(p) { return view.getUint32(p) * 4294967296 + view.getUint32(p + 4); }
+    childBoxes(moof, top.body, top.end, 'traf').forEach(function (traf) {
+      var tfhd = childBoxes(moof, traf.body, traf.end, 'tfhd')[0];
+      if (!tfhd || tfhd.end - tfhd.body < 8) return;
+      var p = tfhd.body, tf = view.getUint32(p) & 0xffffff, id = view.getUint32(p + 4);
+      if (id !== trackId) return;
+      var d = trex[id] || { dur: 0, size: 0, flags: 0 }, def = { dur: d.dur, size: d.size, flags: d.flags }, base = moofStart;
+      var need = 8 + (tf & 0x01 ? 8 : 0) + (tf & 0x02 ? 4 : 0) + (tf & 0x08 ? 4 : 0) + (tf & 0x10 ? 4 : 0) + (tf & 0x20 ? 4 : 0);
+      if (tfhd.end - tfhd.body < need) return;
+      p += 8;
+      if (tf & 0x01) { base = u64(p); p += 8; }
+      if (tf & 0x02) p += 4;
+      if (tf & 0x08) { def.dur = view.getUint32(p); p += 4; }
+      if (tf & 0x10) { def.size = view.getUint32(p); p += 4; }
+      if (tf & 0x20) { def.flags = view.getUint32(p); p += 4; }
+      var tfdt = childBoxes(moof, traf.body, traf.end, 'tfdt')[0];
+      if (tfdt && tfdt.end - tfdt.body >= 8) {
+        var tv = moof[tfdt.body];
+        if (tv === 1 && tfdt.end - tfdt.body >= 12) dts = u64(tfdt.body + 4);
+        else if (tv === 0) dts = view.getUint32(tfdt.body + 4);
+      }
+      var dataPos = base;
+      childBoxes(moof, traf.body, traf.end, 'trun').forEach(function (trun) {
+        var q = trun.body;
+        if (q + 8 > trun.end) return;
+        var ver = moof[q], fl = view.getUint32(q) & 0xffffff, count = view.getUint32(q + 4), firstFlags = null;
+        q += 8;
+        if (q + (fl & 0x01 ? 4 : 0) + (fl & 0x04 ? 4 : 0) > trun.end) return;
+        if (fl & 0x01) { dataPos = base + view.getInt32(q); q += 4; }
+        if (fl & 0x04) { firstFlags = view.getUint32(q); q += 4; }
+        var per = (fl & 0x100 ? 4 : 0) + (fl & 0x200 ? 4 : 0) + (fl & 0x400 ? 4 : 0) + (fl & 0x800 ? 4 : 0);
+        for (var i = 0; i < count && q + per <= trun.end; i++) {
+          var dur = def.dur, size = def.size, flags = i === 0 && firstFlags !== null ? firstFlags : def.flags, cto = 0;
+          if (fl & 0x100) { dur = view.getUint32(q); q += 4; }
+          if (fl & 0x200) { size = view.getUint32(q); q += 4; }
+          if (fl & 0x400) { flags = view.getUint32(q); q += 4; }
+          if (fl & 0x800) { cto = ver === 0 ? view.getUint32(q) : view.getInt32(q); q += 4; }
+          out.push({ offset: dataPos, size: size, dts: dts, cts: dts + cto, dur: dur, key: !((flags >> 16) & 1) });
+          dataPos += size; dts += dur;
+        }
+      });
+    });
+    return out;
+  }
+  // Track ticks to the clip shape the players use: microseconds, the first frame shown at zero.
+  // Samples stay in decode order, which is the order the decoder needs.
+  function samplesToClip(raw, scale, edits) {
+    var shift = null, end = 0;
+    if (edits) for (var e = 0; e < edits.length; e++) if (edits[e].media_time >= 0) { shift = edits[e].media_time * 1e6 / scale; break; }
+    if (shift == null) { shift = Infinity; raw.forEach(function (s) { shift = Math.min(shift, s.cts * 1e6 / scale); }); }
+    var samples = raw.map(function (s) {
+      var ts = Math.round(s.cts * 1e6 / scale - shift), dur = Math.round(s.dur * 1e6 / scale);
+      if (ts + dur > end) end = ts + dur;
+      return { offset: s.offset, size: s.size, ts: ts, dur: dur, key: !!s.key };
+    });
+    return { samples: samples, duration: end / 1e6 };
+  }
+  async function checkDecoder(cfg) {
+    var ok = false;
+    try { ok = (await VideoDecoder.isConfigSupported(cfg)).supported; } catch (err) { ok = false; }
+    if (!ok) throw new Error('This browser cannot play that video format (' + cfg.codec + '). An H.264 MP4 works best.');
   }
   async function indexVideo(blob) {
     if (typeof VideoDecoder === 'undefined') throw new Error('Video clips need Chrome or Edge.');
+    var magic = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+    if (magic.length === 4 && magic[0] === 0x1a && magic[1] === 0x45 && magic[2] === 0xdf && magic[3] === 0xa3) return indexWebm(blob);
     if (typeof MP4Box === 'undefined') throw new Error(READER_MISSING);
     var at = await findMoov(blob), parts = [], size = 0;
     if (at.ftyp) parts.push(new Uint8Array(await blob.slice(at.ftyp.start, at.ftyp.end).arrayBuffer()));
-    parts.push(new Uint8Array(await blob.slice(at.moov.start, at.moov.end).arrayBuffer()));
+    var moov = new Uint8Array(await blob.slice(at.moov.start, at.moov.end).arrayBuffer());
+    parts.push(moov);
     parts.forEach(function (p) { size += p.length; });
     var bytes = new Uint8Array(size), o = 0;
     parts.forEach(function (p) { bytes.set(p, o); o += p.length; });
@@ -2004,25 +2368,53 @@ var Media = (function () {
     try { buf.fileStart = 0; file.appendBuffer(buf); file.flush(); } catch (e) { failed = true; }
     if (failed || !info) throw new Error(NOT_MP4);
     var tr = info.videoTracks[0];
-    if (!tr) throw new Error('That file has no video in it.');
-    var trak = file.getTrackById(tr.id), raw = trak.samples || [];
-    if (!raw.length) throw new Error('That file has no video in it.');
-    // Samples stay in decode order, which is the order the decoder needs.
-    var scale = raw[0].timescale, shift = null, edits = trak.edts && trak.edts.elst && trak.edts.elst.entries;
-    if (edits) for (var e = 0; e < edits.length; e++) if (edits[e].media_time >= 0) { shift = edits[e].media_time * 1e6 / scale; break; }
-    if (shift == null) { shift = Infinity; raw.forEach(function (s) { shift = Math.min(shift, s.cts * 1e6 / s.timescale); }); }
-    var end = 0;
-    var samples = raw.map(function (s) {
-      var ts = Math.round(s.cts * 1e6 / s.timescale - shift), dur = Math.round(s.duration * 1e6 / s.timescale);
-      if (ts + dur > end) end = ts + dur;
-      return { offset: s.offset, size: s.size, ts: ts, dur: dur, key: !!s.is_sync };
-    });
+    if (!tr) throw new Error(NO_VIDEO);
+    var trak = file.getTrackById(tr.id), edits = trak.edts && trak.edts.elst && trak.edts.elst.entries, scale, raw;
+    if (trak.samples && trak.samples.length) {
+      scale = trak.samples[0].timescale;
+      raw = trak.samples.map(function (s) { return { offset: s.offset, size: s.size, cts: s.cts, dur: s.duration, key: !!s.is_sync }; });
+    } else if (hasFragments(moov)) {
+      // A streaming MP4: the sample tables are empty and every few seconds of video has its own moof index.
+      var trex = readTrex(moov), moofs = await findFragments(blob, at.next), dts = 0;
+      scale = tr.timescale; raw = [];
+      for (var m = 0; m < moofs.length; m++) {
+        var got = fragmentSamples(new Uint8Array(await blob.slice(moofs[m].start, moofs[m].end).arrayBuffer()), moofs[m].start, tr.id, trex, dts);
+        for (var g = 0; g < got.length; g++) if (got[g].offset + got[g].size <= blob.size) raw.push(got[g]);
+        if (got.length) dts = got[got.length - 1].dts + got[got.length - 1].dur;
+      }
+    } else raw = [];
+    if (!raw.length) throw new Error(NO_VIDEO);
+    var clip = samplesToClip(raw, scale, edits);
     var cfg = { codec: tr.codec, codedWidth: tr.video.width, codedHeight: tr.video.height }, desc = decoderDescription(trak);
     if (desc) cfg.description = desc;
-    var ok = false;
-    try { ok = (await VideoDecoder.isConfigSupported(cfg)).supported; } catch (err) { ok = false; }
-    if (!ok) throw new Error('This browser cannot play that video format (' + cfg.codec + '). An H.264 MP4 works best.');
-    return { cfg: cfg, samples: samples, duration: end / 1e6, width: tr.video.width, height: tr.video.height, blob: blob };
+    await checkDecoder(cfg);
+    return { cfg: cfg, samples: clip.samples, duration: clip.duration, width: tr.video.width, height: tr.video.height, blob: blob };
+  }
+  // WebM is read in 8 MB slices: only element headers are kept, never the video data.
+  async function indexWebm(blob) {
+    var scan = WebmIndex.createScanner();
+    for (var pos = 0; pos < blob.size; pos += WEBM_SLICE) {
+      scan.push(new Uint8Array(await blob.slice(pos, pos + WEBM_SLICE).arrayBuffer()), pos);
+      await ExportPace.yieldNow();
+    }
+    var r = scan.result();
+    if (!r.track || !r.samples.length) throw new Error(r.broken ? NOT_MP4 : NO_VIDEO);
+    var codec = WebmIndex.codecConfig(r.track, r.firstFrameByte);
+    if (!codec) throw new Error('This video format (' + r.track.codecId + ') isn’t supported. An MP4 or a VP8/VP9 WebM works best.');
+    if (r.laced) throw new Error('This WebM file stores its video in a way this page can’t read.');
+    var first = Infinity, end = 0;
+    r.samples.forEach(function (s) { if (s.ts < first) first = s.ts; });
+    var samples = r.samples.filter(function (s) { return s.offset + s.size <= blob.size; }).map(function (s) {
+      var ts = s.ts - first;
+      if (ts + s.dur > end) end = ts + s.dur;
+      return { offset: s.offset, size: s.size, ts: ts, dur: s.dur, key: s.key };
+    });
+    if (!samples.length) throw new Error(NO_VIDEO);
+    var cfg = { codec: codec.codec };
+    if (r.track.width && r.track.height) { cfg.codedWidth = r.track.width; cfg.codedHeight = r.track.height; }
+    if (codec.description) cfg.description = codec.description;
+    await checkDecoder(cfg);
+    return { cfg: cfg, samples: samples, duration: end / 1e6, width: r.track.width, height: r.track.height, blob: blob };
   }
   function keyIndexBefore(samples, us) {
     var k = 0;
@@ -2040,7 +2432,7 @@ var Media = (function () {
     return end;
   }
   // Like Player, but plays once (no loop) and reads the file a little at a time.
-  function ClipPlayer(src) { this.src = src; this.dec = null; this.queue = []; this.cur = null; this.next = 0; this.ended = false; this.lastUs = -1; this.err = null; this.wake = null; this.buf = null; this.bufFrom = 0; this.bufTo = 0; this.bufAt = 0; }
+  function ClipPlayer(src) { this.src = src; this.dec = null; this.queue = []; this.cur = null; this.next = 0; this.ended = false; this.flushing = null; this.lastUs = -1; this.err = null; this.wake = null; this.buf = null; this.bufFrom = 0; this.bufTo = 0; this.bufAt = 0; }
   ClipPlayer.prototype.reset = function (us) {
     var self = this;
     this.queue.forEach(function (f) { f.close(); });
@@ -2052,6 +2444,7 @@ var Media = (function () {
       error: function (e) { self.err = e; if (self.wake) self.wake(); }
     });
     this.dec.configure(this.src.cfg);
+    this.flushing = null;
     this.next = keyIndexBefore(this.src.samples, us); this.ended = false;
   };
   ClipPlayer.prototype.closeFrames = Player.prototype.closeFrames;
@@ -2059,6 +2452,7 @@ var Media = (function () {
     this.closeFrames();
     this.buf = null;
     if (this.dec) { try { this.dec.close(); } catch (e) { /* fine */ } this.dec = null; }
+    this.flushing = null;
   };
   ClipPlayer.prototype.sampleData = async function (i) {
     var S = this.src.samples;
@@ -2089,9 +2483,7 @@ var Media = (function () {
           this.dec.decode(new EncodedVideoChunk({ type: s.key ? 'key' : 'delta', timestamp: s.ts, duration: s.dur, data: data }));
         }
       } else if (!this.ended) {
-        await this.dec.flush();
-        this.ended = true;
-        continue;
+        startFlush(this);
       } else break;
       await new Promise(function (r) { self.wake = r; if (self.dec && 'ondequeue' in self.dec) self.dec.addEventListener('dequeue', r, { once: true }); setTimeout(r, 4); });
       this.wake = null;
@@ -2141,7 +2533,8 @@ var Media = (function () {
   };
   Sink.prototype.blob = function (type) { return new Blob(this.parts.map(function (p) { return p.data; }), { type: type }); };
 
-  return { openMotion: openMotion, Player: Player, indexVideo: indexVideo, ClipPlayer: ClipPlayer, boxHeader: boxHeader, keyIndexBefore: keyIndexBefore, readRuns: readRuns, qrCanvas: qrCanvas, fullUrl: fullUrl, Sink: Sink };
+  return { openMotion: openMotion, Player: Player, indexVideo: indexVideo, ClipPlayer: ClipPlayer, boxHeader: boxHeader, keyIndexBefore: keyIndexBefore, readRuns: readRuns,
+    readTrex: readTrex, fragmentSamples: fragmentSamples, samplesToClip: samplesToClip, qrCanvas: qrCanvas, fullUrl: fullUrl, Sink: Sink };
 })();
 
 /* Hymn numbers: recognize which hymn a downloaded file is, and which
@@ -7907,7 +8300,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   var caps = [];
   var ui = {
     folder: lsGet('hp.folder') || '', filter: '', show: 'all', sort: 'name', open: null, renaming: null, newFolder: false, libMsg: null, missingOpen: false,
-    format: 'mp3', cursor: 0, span: 1200, spanHold: false, zoom: 1, sel: null, stored: null, lastExport: null, exporting: false, bgImg: null, libDrag: null, motion: null, motionErr: '', bgPrev: null, vidSize: 720, speed: 1, rec: null, recSpeed: 1, wordSel: null, beatSel: null, lyricDrafts: {}, lyricOriginals: {}, songCol: 1, ghost: false, lyricPick: null, labelOpen: null, colCopy: null, lyricHlFor: null, taps: [], checked: {}, expanded: {}, renamingGroup: null, bulk: false, outlines: null, fillPick: false, fillWin: null, bgTarget: 'top', picTool: null, cropView: null, fileTyped: null, fileKey: null,
+    format: 'mp3', cursor: 0, span: 1200, spanHold: false, zoom: 1, sel: null, stored: null, lastExport: null, exporting: false, exportRun: null, bgImg: null, libDrag: null, motion: null, motionErr: '', bgPrev: null, vidSize: 720, speed: 1, rec: null, recSpeed: 1, wordSel: null, beatSel: null, lyricDrafts: {}, lyricOriginals: {}, songCol: 1, ghost: false, lyricPick: null, labelOpen: null, colCopy: null, lyricHlFor: null, taps: [], checked: {}, expanded: {}, renamingGroup: null, bulk: false, outlines: null, fillPick: false, fillWin: null, bgTarget: 'top', picTool: null, cropView: null, fileTyped: null, fileKey: null,
     pulsePlay: null, pulseLoop: true, pulseSound: true, lineNow: null, recordMoves: false, moveSel: null, moveDrag: null, shapeMode: false, shapeSel: null, shapeDrag: null, shapeCopy: null
   };
   var SPEEDS = [1, 1.25, 1.5, 2];
@@ -9678,15 +10071,16 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       h += '<i class="duck" style="left:' + pct(Math.max(0, c.start - plan.ramp)) + ';width:' + pct(c.len + 2 * plan.ramp) + '"></i>';
     });
     var sel = ui.sel || {};
+    pictureLayers().forEach(function (l) { if (l.kind === 'video' && !vidIndex[l.key] && lib[l.key] && lib[l.key].file) videoIndex(l.key); });
     plan.music.forEach(function (c, i) {
       var fi = (c.fi / c.len * 100).toFixed(2), fo = (100 - c.fo / c.len * 100).toFixed(2);
-      var paired = !!(c.pair || c.pairMissing);
-      h += '<div class="clip' + (i % 2 ? ' b' : '') + (paired ? ' pair' : '') + (c.mute ? ' muted' : '') + (isSongLane(sel.lane) && sel.id === c.id ? ' sel' : '') + '" data-lane="items" data-id="' + c.id + '" title="' + esc(nameOf(c)) + '" style="top:' + (22 + (i % 2) * 24) + 'px;left:' + pct(c.start) + ';width:' + pct(c.len) +
-        ';clip-path:polygon(' + fi + '% 0,' + fo + '% 0,100% 100%,0 100%)"><canvas data-k="' + esc(c.key) + '" data-in="' + c.in + '" data-len="' + c.len + '"></canvas>' + clipMark('items', c.id) + '<span class="lbl">' + (i + 1) + ' · ' + esc(nameOf(c)) + (paired ? ' + 2' : '') + '</span></div>';
+      var paired = !!(c.pair || c.pairMissing), warn = vidWarn([c.key, c.pair && c.pair.key]);
+      h += '<div class="clip' + (i % 2 ? ' b' : '') + (paired ? ' pair' : '') + (c.mute ? ' muted' : '') + (warn ? ' vbad' : '') + (isSongLane(sel.lane) && sel.id === c.id ? ' sel' : '') + '" data-lane="items" data-id="' + c.id + '" title="' + esc(nameOf(c)) + '" style="top:' + (22 + (i % 2) * 24) + 'px;left:' + pct(c.start) + ';width:' + pct(c.len) +
+        ';clip-path:polygon(' + fi + '% 0,' + fo + '% 0,100% 100%,0 100%)"><canvas data-k="' + esc(c.key) + '" data-in="' + c.in + '" data-len="' + c.len + '"></canvas>' + warn + clipMark('items', c.id) + '<span class="lbl">' + (i + 1) + ' · ' + esc(nameOf(c)) + (paired ? ' + 2' : '') + '</span></div>';
     });
     plan.spoken.forEach(function (c) {
-      var prefix = showsPicture(findItem('spoken', c.id)) ? 'Video · ' : '';
-      h += '<div class="clip voice' + (c.mute ? ' muted' : '') + (sel.lane === 'spoken' && sel.id === c.id ? ' sel' : '') + '" data-lane="spoken" data-id="' + c.id + '" title="' + esc(nameOf(c)) + '" style="top:74px;left:' + pct(c.start) + ';width:' + pct(c.len) + '">' + clipMark('spoken', c.id) + '<span class="lbl">' + esc(prefix + nameOf(c)) + '</span></div>';
+      var prefix = showsPicture(findItem('spoken', c.id)) ? 'Video · ' : '', warn = vidWarn([c.key]);
+      h += '<div class="clip voice' + (c.mute ? ' muted' : '') + (warn ? ' vbad' : '') + (sel.lane === 'spoken' && sel.id === c.id ? ' sel' : '') + '" data-lane="spoken" data-id="' + c.id + '" title="' + esc(nameOf(c)) + '" style="top:74px;left:' + pct(c.start) + ';width:' + pct(c.len) + '">' + warn + clipMark('spoken', c.id) + '<span class="lbl">' + esc(prefix + nameOf(c)) + '</span></div>';
     });
     mix.pictures.forEach(function (it) {
       var pname = lib[it.key] ? lib[it.key].name : it.name;
@@ -9792,6 +10186,14 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     $('sortRows').hidden = mix.texts.length < 2;
     $('sortRows').disabled = TextRows.isSorted(tidyRows(), mix.texts, mix.groups, shownStart);
     drawClipWaves();
+  }
+  // A ⚠ on a timeline clip whose video picture can't be shown; hovering it gives the reason.
+  function vidWarn(keys) {
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (key && isVideoKey(key) && vidErr[key]) return '<i class="vidwarn" title="' + esc(vidErr[key]) + '">⚠</i>';
+    }
+    return '';
   }
   function clipMark(lane, id) {
     var list = muteStates(lane, id), mark = list && ClipMute.mark(list);
@@ -11106,6 +11508,23 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     return keyCanvas;
   }
   // `source(layer, t)` gives { img, w, h } to draw, or null while it is still loading.
+  // Preview only: a video that can't be shown gets a dark box with the reason, sized to fit the box.
+  function paintVideoError(g, box, text, H) {
+    var pad = Math.max(6, Math.min(box.w, box.h) * 0.06), size = clamp(Math.round(Math.min(box.w, box.h) / 10), 9, Math.round(H / 24)), lines;
+    g.save();
+    g.fillStyle = 'rgba(0,0,0,0.75)';
+    g.fillRect(box.x, box.y, box.w, box.h);
+    g.beginPath(); g.rect(box.x, box.y, box.w, box.h); g.clip();
+    for (;; size--) {
+      g.font = '600 ' + size + 'px "Figtree", sans-serif';
+      lines = wrapText(g, '⚠ ' + text, Math.max(10, box.w - pad * 2));
+      if (size <= 9 || lines.length * size * 1.3 <= box.h - pad * 2) break;
+    }
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    var lh = size * 1.3, y0 = box.y + box.h / 2 - (lines.length - 1) * lh / 2;
+    lines.forEach(function (line, i) { g.fillText(line, box.x + box.w / 2, y0 + i * lh); });
+    g.restore();
+  }
   function paintPictures(g, W, H, t, source, boxes) {
     var layers = pictureLayers();
     if (!layers.length) return;
@@ -11149,6 +11568,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
         } else if (blurCv) g.drawImage(blurCv, 0, 0, blurW, blurH, -rect.w / 2, -rect.h / 2, rect.w, rect.h);
         else g.drawImage(src.img, r.sx, r.sy, r.sw, r.sh, -rect.w / 2, -rect.h / 2, rect.w, rect.h);
         g.restore();
+      } else if (boxes && a > 0 && l.kind === 'video' && vidErr[l.key]) {
+        paintVideoError(g, box, vidErr[l.key], H);
       } else if (boxes && a > 0) {
         g.save(); g.setLineDash([4, 4]); g.lineWidth = 1; g.strokeStyle = 'rgba(255,255,255,0.4)';
         g.strokeRect(box.x + 0.5, box.y + 0.5, box.w - 1, box.h - 1);
@@ -11359,7 +11780,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       vidIndex[key] = e && e.file ? Media.indexVideo(e.file) : Promise.reject(new Error('that video is not in the library'));
       vidIndex[key].then(function (idx) { vidSize[key] = { w: idx.width, h: idx.height }; renderPictures(); }, function (err) {
         vidErr[key] = 'This video’s picture can’t be shown: ' + errText(err, 'it could not be read');
-        renderSpoken(); renderPictures();
+        renderSpoken(); renderPictures(); renderTimeline();
       });
     }
     return vidIndex[key];
@@ -11382,7 +11803,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       } catch (err) {
         if (clipPlayers[id] === cp && !vidErr[layer.key]) {
           vidErr[layer.key] = 'This video’s picture can’t be shown: ' + errText(err, 'the browser could not decode it');
-          renderSpoken(); renderPictures();
+          renderSpoken(); renderPictures(); renderTimeline();
         }
       }
       cp.busy = false;
@@ -15882,7 +16303,14 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   var downloadsReady = window.claude && window.claude.use ? window.claude.use('downloads').catch(function () { return null; }) : null;
   var canWebm = typeof AudioEncoder !== 'undefined' && typeof WebMMuxer !== 'undefined';
   var canVideo = canWebm && typeof VideoEncoder !== 'undefined';
-  function say(text, isErr) { var m = $('exportMsg'); m.textContent = text; m.className = 'msg' + (isErr ? ' err' : ''); }
+  function say(text, isErr) {
+    var m = $('exportMsg'), run = ui.exportRun;
+    m.textContent = text; m.className = 'msg' + (isErr ? ' err' : '');
+    if (!run || isErr) return;
+    var wasStuck = run.stuckShown;
+    ExportWatch.beat(run, Date.now(), text);
+    if (wasStuck) setExportTitle('progress', exportFraction);
+  }
   // Where everything ends, not counting text set to show the whole video.
   function contentEnd() {
     var texts = mix.texts.map(function (tx) {
@@ -16019,11 +16447,32 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     if (titleRestore) { clearTimeout(titleRestore); titleRestore = null; }
     if (titleWaitVisible) { document.removeEventListener('visibilitychange', titleWaitVisible); titleWaitVisible = null; }
     document.title = ExportPace.title(state, WS.name, fraction);
+    if (state !== 'stuck' && ui.exportRun) ui.exportRun.stuckShown = false;
     if (state === 'done' || state === 'stopped') restoreTitleSoon();
   }
-  function progress(done, total, verb) { $('barFill').style.width = (done * 100).toFixed(1) + '%'; say(verb + ' ' + fmt(total * done) + ' of ' + fmt(total) + '…'); setExportTitle('progress', done); }
+  var exportFraction = 0;
+  function progress(done, total, verb) { exportFraction = done; $('barFill').style.width = (done * 100).toFixed(1) + '%'; say(verb + ' ' + fmt(total * done) + ' of ' + fmt(total) + '…'); setExportTitle('progress', done); }
+  // Every minute or so, flag an export that has stopped moving. Throttling in a hidden tab is fine here.
+  function watchTick() {
+    var run = ui.exportRun;
+    if (!run || run.stuckShown || !ExportWatch.isStuck(run, Date.now())) return;
+    say(ExportWatch.stuckText(run.stage), true);
+    setExportTitle('stuck');
+    run.stuckShown = true;
+  }
+  function closeExportCodecs(run) {
+    run.codecs.forEach(function (c) { try { if (c.state !== 'closed') c.close(); } catch (e) { /* already closed by the export's own cleanup */ } });
+  }
+  function stopExport() {
+    var run = ui.exportRun;
+    if (!run || run.stopped) return;
+    $('exportStop').disabled = true;
+    ExportWatch.stop(run);
+    closeExportCodecs(run);
+  }
   async function encodeAudioFile(pl, fmtNow, len, verb) {
     verb = verb || 'Mixing';
+    var run = ui.exportRun;
     var k = outFactor(), N = Math.round(len * SR), block = 10 * SR, parts = [], enc = fmtNow === 'mp3' ? new lamejs.Mp3Encoder(2, SR, 192) : null;
     var conv = convFor(k), outLen = ProjectSpeed.outputLength(len, k);
     async function write(got) {
@@ -16034,17 +16483,19 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
         for (var o = 0; o < count; o += 57600) {
           var out = enc.encodeBuffer(l.subarray(o, o + 57600), r.subarray(o, o + 57600));
           if (out.length) parts.push(u8(out));
-          if (o % 115200 === 0) await ExportPace.yieldNow();
+          if (o % 115200 === 0) { await ExportPace.yieldNow(); ExportWatch.check(run); }
         }
       } else parts.push(u8(E.interleave(l, r)));
     }
     for (var s = 0; s < N; s += block) {
       var n = Math.min(block, N - s);
       await Pcm.ensure(E.keysBetween(pl, s / SR, (s + n) / SR));
+      ExportWatch.check(run);
       var blk = cutFade(E.renderBlock(pl, s, n, Pcm.peek), s, len, pl);
       await write(conv.push(blk.L, blk.R));
       progress((s + n) / N, outLen, verb);
       await ExportPace.yieldNow();
+      ExportWatch.check(run);
     }
     await write(conv.finish());
     if (enc) { var tail = enc.flush(); if (tail.length) parts.push(u8(tail)); }
@@ -16113,6 +16564,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   // and each plan becomes a sound-only file, all from the same pass.
   async function encodeMedia(pls, withVideo, how, len, show) {
     if (show && (!withVideo || how.container !== 'mp4')) throw new Error('the show package needs an MP4 video');
+    var run = ui.exportRun;
     var v = videoShape(), err = null, bgp = null;
     var m4a = !!show && show.audio === 'm4a', wav = !!show && show.audio === 'wav';
     var sinks = pls.map(function () { return new Media.Sink(); });
@@ -16126,6 +16578,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       if (!muxer) return null;
       var ae = new AudioEncoder({ output: function (c, m) { muxer.addAudioChunk(c, m); }, error: function (e) { err = e; } });
       ae.configure(m4a ? AAC_CONFIG : { codec: how.acodec, sampleRate: SR, numberOfChannels: 2, bitrate: 160000 });
+      if (run) run.codecs.push(ae);
       return ae;
     });
     var liveAes = aes.filter(Boolean);
@@ -16154,14 +16607,17 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
           try { idx = await videoIndex(l.key); }
           catch (e) { throw new Error('the video “' + (lib[l.key] ? lib[l.key].name : l.key) + '” could not be read (' + errText(e, 'unknown problem') + ')'); }
           clips[layerKey(l)] = { layer: l, player: new Media.ClipPlayer(idx) };
+          if (run) run.codecs.push(clips[layerKey(l)].player);
         }
+        ExportWatch.check(run);
         var vcfg = { codec: how.vcodec, width: v.W, height: v.H, bitrate: v.bitrate, framerate: v.fps };
         if (how.vmux === 'avc') vcfg.avc = { format: 'avc' };
         ve = new VideoEncoder({ output: function (c, m) { (show ? [videoMuxer] : muxers).forEach(function (mx) { mx.addVideoChunk(c, m); }); }, error: function (e) { err = e; } });
         ve.configure(vcfg);
+        if (run) run.codecs.push(ve);
         cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(v.W, v.H) : Object.assign(document.createElement('canvas'), { width: v.W, height: v.H });
         g = cv.getContext('2d');
-        if (v.motion) bgp = new Media.Player(ui.motion);
+        if (v.motion) { bgp = new Media.Player(ui.motion); if (run) run.codecs.push(bgp); }
       }
       var speed = outFactor(), outLen = ProjectSpeed.outputLength(len, speed), motionSpeed = mix.opts.motionSpeed || 1;
       var convs = pls.map(function () { return convFor(speed); });
@@ -16202,8 +16658,9 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
           ve.encode(vf, { keyFrame: f % key === 0 });
           vf.close();
           await ExportPace.untilRoom(ve, 6);
+          ExportWatch.check(run);
           if (err) throw err;
-          if (f % 15 === 0) { progress(f / frames, outLen, 'Building the video'); await ExportPace.yieldNow(); }
+          if (f % 15 === 0) { progress(f / frames, outLen, 'Building the video'); await ExportPace.yieldNow(); ExportWatch.check(run); }
         }
       };
       for (var s = 0; s < N; s += block) {
@@ -16211,24 +16668,29 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
         var keys = [];
         pls.forEach(function (p) { E.keysBetween(p, s / SR, (s + n) / SR).forEach(function (k) { if (keys.indexOf(k) < 0) keys.push(k); }); });
         await Pcm.ensure(keys);
+        ExportWatch.check(run);
         pls.forEach(function (p, pi) {
           var blk = cutFade(E.renderBlock(p, s, n, Pcm.peek), s, len, p);
           sendAudio(pi, convs[pi].push(blk.L, blk.R));
         });
         if (withVideo) await drawFramesUntil(Math.min(frames, Math.ceil(outPos[0] / SR * v.fps)));
         for (var ai2 = 0; ai2 < liveAes.length; ai2++) await ExportPace.untilRoom(liveAes[ai2], 4);
+        ExportWatch.check(run);
         if (err) throw err;
         progress((s + n) / N, outLen, withVideo ? 'Building the video' : 'Mixing');
         await ExportPace.yieldNow();
+        ExportWatch.check(run);
       }
       convs.forEach(function (conv, pi) {
         sendAudio(pi, conv.finish());
         if (m4a && show.lead) encodeChunk(pi, new Float32Array(show.lead), new Float32Array(show.lead));
       });
       if (withVideo) await drawFramesUntil(frames);
+      ExportWatch.check(run);
       if (err) throw err;
       if (ve) await ve.flush();
       for (var ai = 0; ai < liveAes.length; ai++) await liveAes[ai].flush();
+      ExportWatch.check(run);
       if (err) throw err;
       muxers.forEach(function (mx) { if (mx) mx.finalize(); });
       if (videoMuxer) videoMuxer.finalize();
@@ -16272,11 +16734,19 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     try { await ensureSegmenter(); } catch (e) { throw new Error('background blur could not be loaded (check the internet connection)'); }
   }
   function setVocalExport(next) { mix.vocalExport = next; saveSoon(); }
-  var askResolve = null;
+  // A question during an export pauses the stuck check: a person reading it is not a stuck export.
+  var askResolve = null, askRun = null;
+  function releaseAskRun() {
+    var run = askRun;
+    askRun = null;
+    if (run) ExportWatch.resume(run, Date.now());
+  }
   function askToContinue(title, text, yesLabel) {
     return new Promise(function (resolve) {
-      if (askResolve) askResolve(false);
+      if (askResolve) { askResolve(false); releaseAskRun(); }
       askResolve = resolve;
+      askRun = ui.exportRun || null;
+      if (askRun) ExportWatch.pause(askRun);
       $('askTitle').textContent = title; $('askText').textContent = text; $('askYes').textContent = yesLabel;
       var dlg = $('askDlg'); if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');
     });
@@ -16284,6 +16754,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   function answerAsk(yes) {
     var resolve = askResolve;
     askResolve = null;
+    releaseAskRun();
     closeDlg('askDlg');
     if (resolve) resolve(yes);
   }
@@ -16294,7 +16765,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   })();
   // The show package: one silent MP4 and the sound files, made in one pass so they all start together.
   async function exportShow(base, len) {
-    var title = ShowPackage.titleFor(mix.name, ProjectSpeed.fileSuffix(mix.opts.speed, WS.id));
+    var run = ui.exportRun;
+    var title =ShowPackage.titleFor(mix.name, ProjectSpeed.fileSuffix(mix.opts.speed, WS.id));
     if (title === null) throw new Error('give the project a name first, because the show package needs a title');
     var vst = VocalExport.clean(mix.vocalExport), audio = showAudio(), tp = showTracks(audio);
     if (tp.warning && !(await askToContinue('Only one sound file', ShowPackage.warningText(tp.warning), 'Make the package'))) {
@@ -16335,7 +16807,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       { name: 'showsong.json', parts: [new TextEncoder().encode(JSON.stringify(json, null, 2))] },
       { name: 'video.mp4', parts: res.video.parts }
     ].concat(tp.tracks.map(function (t, k) { return { name: t.file, parts: res.audio[k].parts }; })));
-    ui.lastExport = { files: [{ base: base, ext: ShowPackage.EXT, blob: new Blob(pieces, { type: 'application/zip' }), parts: null }], video: true, show: true };
+    ExportWatch.check(run);
+    ui.lastExport ={ files: [{ base: base, ext: ShowPackage.EXT, blob: new Blob(pieces, { type: 'application/zip' }), parts: null }], video: true, show: true };
     var made = ['vocals', 'music'].filter(function (v) { return tp.tracks.some(function (t) { return t.version === v; }); });
     setVocalExport(VocalExport.withExport(vst, made, ymd(now), pad(now.getHours()) + ':' + pad(now.getMinutes()), 'show'));
     renderExportNote();
@@ -16360,7 +16833,11 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       if (navigator.locks) navigator.locks.request('export-' + Date.now() + '-' + Math.random().toString(36).slice(2), function () { return new Promise(function (r) { releaseKeep = r; }); }).catch(function () { releaseKeep = null; });
     } catch (e) { releaseKeep = null; }
     try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) { lock = null; }
-    try {
+    var run = ExportWatch.create(Date.now());
+    ui.exportRun = run;
+    $('exportStop').hidden = false; $('exportStop').disabled = false;
+    var watch = setInterval(watchTick, 5000);
+    async function job() {
       if (showPick()) await exportShow(base, len);
       else {
         var vst = VocalExport.clean(mix.vocalExport);
@@ -16387,7 +16864,8 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
             res.push(await encodeAudioFile(outs[oi].plan, fmtNow, len, verb));
           }
         }
-        ui.lastExport = { files: outs.map(function (o, i) { return { base: o.base, ext: res[i].ext, blob: res[i].blob, parts: res[i].parts }; }), video: fmtNow === 'video' };
+        ExportWatch.check(run);
+        ui.lastExport ={ files: outs.map(function (o, i) { return { base: o.base, ext: res[i].ext, blob: res[i].blob, parts: res[i].parts }; }), video: fmtNow === 'video' };
         if (useVersions) {
           var now = new Date();
           setVocalExport(VocalExport.withExport(vst, versions, ymd(now), pad(now.getHours()) + ':' + pad(now.getMinutes())));
@@ -16403,10 +16881,19 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
         setExportTitle('done');
         await deliver();
       }
+    }
+    var stopped = false;
+    try {
+      await ExportWatch.race(job(), run);
     } catch (err) {
       setExportTitle('stopped');
-      say('The export stopped: ' + (err && err.message ? err.message : 'something went wrong') + '. Nothing was saved.', true);
+      if (ExportWatch.isStop(err)) { stopped = true; say('Export stopped. Nothing was saved.'); }
+      else say('The export stopped: ' + (err && err.message ? err.message : 'something went wrong') + '. Nothing was saved.', true);
     }
+    clearInterval(watch);
+    $('exportStop').hidden = true;
+    ui.exportRun = null;
+    if (stopped) { ui.lastExport = null; $('saveAgain').hidden = true; }
     if (lock) { try { lock.release(); } catch (e) { /* fine */ } }
     if (releaseKeep) releaseKeep();
     ui.exporting = false; $('bar').hidden = true; $('exportBtn').disabled = !plan.total;
@@ -16441,8 +16928,16 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     $('saveAgain').hidden = false;
     $('saveAgain').textContent = button;
     say((one ? 'The file is ready.' : 'The files are ready.') + ' A save window should open now. If it does not, press ' + button + '.');
+    // The save window waits for the person, so the stuck check is paused until it is answered.
+    // The file is made, so Stop goes away.
+    var run = ui.exportRun;
+    if (run) { ExportWatch.pause(run); $('exportStop').hidden = true; }
     var dl = await downloadsReady;
-    if (!dl) { say('This view cannot save files. Open the page from your Claude artifacts and export there.', true); return; }
+    if (!dl) {
+      if (run) ExportWatch.resume(run, Date.now());
+      say('This view cannot save files. Open the page from your Claude artifacts and export there.', true);
+      return;
+    }
     await sleep(0);
     files.forEach(function (f) { if (!direct && !f.zip) f.zip = new Blob(E.zipOne(fileName(f), f.parts), { type: 'application/zip' }); });
     var saved = [];
@@ -16464,6 +16959,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
       else if (code === 'too_large') say(before + 'That file is too large to save from here. Try 720p, or MP3 or WebM audio.', true);
       else say(before + 'This view could not save the file. Open the page from your Claude artifacts and export there.', true);
     }
+    if (run) ExportWatch.resume(run, Date.now());
   }
 
   /* ---------- trim dialog ---------- */
@@ -18390,6 +18886,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     ['showAudioM4a', 'showAudioWav'].forEach(function (id) { $(id).onchange = function () { ui.showAudio = this.value; lsSet('hp.showAudio', ui.showAudio); ui.lastExport = null; $('saveAgain').hidden = true; renderExportNote(); }; });
     ['vexpBoth', 'vexpVocals', 'vexpMusic', 'vexpShow'].forEach(function (id) { $(id).onchange = function () { setVocalExport(VocalExport.withPick(VocalExport.clean(mix.vocalExport), this.value)); ui.lastExport = null; $('saveAgain').hidden = true; renderExportNote(); }; });
     $('exportBtn').onclick = exportMix;
+    $('exportStop').onclick = stopExport;
     $('saveAgain').onclick = deliver;
     $('usedDate').addEventListener('change', function () {
       var v = this.value; if (!v) return;
