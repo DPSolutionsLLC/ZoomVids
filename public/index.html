@@ -1136,6 +1136,8 @@ html:not([data-workspace="karaoke"]) [data-karaoke-only] { display: none !import
             <label><input type="radio" name="showAudio" id="showAudioM4a" value="m4a"> M4A, smaller</label>
             <label><input type="radio" name="showAudio" id="showAudioWav" value="wav"> WAV, full quality</label>
             <p class="note" id="showAudioNote" style="width:100%"></p>
+            <div id="showTracksList" style="width:100%"></div>
+            <p class="note" id="showTracksNote" style="width:100%"></p>
           </fieldset>
           <label data-hymn-only><input type="checkbox" id="markUsed"> Mark these recordings and scriptures as used on <input type="date" id="usedDate"></label>
           <div class="btnrow">
@@ -4956,6 +4958,7 @@ var VocalExport = (function () {
   var PICKS = ['both', 'vocals', 'music', 'show'];
   var VERSIONS = ['vocals', 'music'];
   var SHOW_LABELS = { vocals: 'vocals', music: 'music only' };
+  var SHOW_ROLES = ['instrumental', 'vocal', 'other', 'video'];
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   function cleanPick(p) { return PICKS.indexOf(p) >= 0 ? p : 'both'; }
   function versionsFor(pick) {
@@ -5001,44 +5004,72 @@ var VocalExport = (function () {
     }
     return made.slice();
   }
+  function cleanLabels(labels) {
+    if (!Array.isArray(labels) || !labels.length || labels.length > SHOW_ROLES.length) return null;
+    for (var i = 0; i < labels.length; i++) if (typeof labels[i] !== 'string' || !labels[i].trim()) return null;
+    return labels.slice();
+  }
   function cleanLast(last) {
     if (!last || typeof last !== 'object') return null;
     if (typeof last.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(last.date)) return null;
     if (typeof last.time !== 'string' || !/^\d{2}:\d{2}$/.test(last.time)) return null;
+    var labels = last.pkg === 'show' ? cleanLabels(last.labels) : null;
+    if (labels) return { date: last.date, time: last.time, pkg: 'show', labels: labels };
     var made = cleanMade(last.made);
     if (!made) return null;
     var out = { date: last.date, time: last.time, made: made };
     if (last.pkg === 'show') out.pkg = 'show';
     return out;
   }
-  function clean(raw) {
-    var out = { pick: cleanPick(raw && raw.pick) };
-    var last = cleanLast(raw && raw.last);
-    if (last) out.last = last;
-    return out;
+  function cleanShowOn(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    var out = {}, any = false;
+    SHOW_ROLES.forEach(function (role) {
+      if (typeof raw[role] === 'boolean') { out[role] = raw[role]; any = true; }
+    });
+    return any ? out : null;
   }
-  function withPick(state, pick) {
+  function build(pick, last, showOn) {
     var out = { pick: cleanPick(pick) };
-    if (state && state.last) out.last = state.last;
+    var cleanedLast = cleanLast(last);
+    if (cleanedLast) out.last = cleanedLast;
+    var cleanedShowOn = cleanShowOn(showOn);
+    if (cleanedShowOn) out.showOn = cleanedShowOn;
     return out;
   }
-  function withExport(state, made, date, time, pkg) {
-    var last = { date: date, time: time, made: made.slice() };
-    if (pkg === 'show') last.pkg = 'show';
-    return { pick: cleanPick(state && state.pick), last: last };
+  function clean(raw) { return build(raw && raw.pick, raw && raw.last, raw && raw.showOn); }
+  function withPick(state, pick) { return build(pick, state && state.last, state && state.showOn); }
+  function withExport(state, made, date, time, pkg, labels) {
+    var last = pkg === 'show'
+      ? { date: date, time: time, pkg: 'show', labels: (labels || []).slice() }
+      : { date: date, time: time, made: made.slice() };
+    return build(state && state.pick, last, state && state.showOn);
+  }
+  function withShowOn(state, role, on, defaultOn) {
+    var current = clean(state);
+    if (SHOW_ROLES.indexOf(role) < 0) return current;
+    var showOn = Object.assign({}, current.showOn);
+    if (on === defaultOn) delete showOn[role]; else showOn[role] = !!on;
+    return build(current.pick, current.last, showOn);
+  }
+  function joinAnd(words) {
+    if (words.length < 2) return words.join('');
+    return words.slice(0, -1).join(', ') + ' and ' + words[words.length - 1];
   }
   function noteText(last) {
     if (!last) return null;
     var parts = last.date.split('-');
     var dayText = parseInt(parts[2], 10) + ' ' + MONTHS[parseInt(parts[1], 10) - 1] + ' ' + parts[0];
-    var what = last.pkg === 'show'
-      ? 'show package (' + last.made.map(function (v) { return SHOW_LABELS[v]; }).join(' and ') + ')'
-      : last.made.map(label).join(' and ');
+    var what = last.pkg === 'show' && last.labels
+      ? 'show package (' + joinAnd(last.labels) + ')'
+      : last.pkg === 'show'
+        ? 'show package (' + last.made.map(function (v) { return SHOW_LABELS[v]; }).join(' and ') + ')'
+        : last.made.map(label).join(' and ');
     return 'Last exported ' + dayText + ' at ' + last.time + ': ' + what + '.';
   }
   return {
     PICKS: PICKS, cleanPick: cleanPick, versionsFor: versionsFor, forVersion: forVersion, check: check,
-    fileBase: fileBase, label: label, clean: clean, withPick: withPick, withExport: withExport, noteText: noteText
+    fileBase: fileBase, label: label, clean: clean, withPick: withPick, withExport: withExport, withShowOn: withShowOn, noteText: noteText
   };
 })();
 
@@ -5114,25 +5145,67 @@ var ProjectSpeed = (function () {
   };
 })();
 
-/* The show package for ShowRunner: which sound files go in, the showsong.json details file, length checks,
-   and finding how late an encoded sound starts. Pure functions. */
+/* The show package for ShowRunner: one sound file for each kind of sound source, the showsong.json details file,
+   length checks, and finding how late an encoded sound starts. Pure functions. */
 var ShowPackage = (function () {
-  var FORMAT = 'showsong', FORMAT_VERSION = 1, EXT = 'showsong';
-  var ROLES = ['instrumental', 'vocal'];
-  var WARNINGS = {
-    noVocal: 'No track in this project is marked Vocal, so the package will have one sound file, Instrumental, with the project\'s sound as it is now. To include a with-vocals track, mark the vocal track as Vocal in Tracks.',
-    onlyVocal: 'Every song\'s sound comes from its vocal track, so a music-only track would be silent. The package will have one sound file, With vocals.'
-  };
-  function music(audio) { return { version: 'music', file: 'instrumental.' + audio, role: 'instrumental', label: 'Instrumental' }; }
-  function vocal(audio) { return { version: 'vocals', file: 'vocal.' + audio, role: 'vocal', label: 'With vocals' }; }
-  function tracksFor(opts) {
-    var audio = opts.audio;
-    if (audio !== 'wav' && audio !== 'm4a') throw new Error('unknown sound file type ' + audio);
-    if (!opts.hasVocal) return { tracks: [music(audio)], warning: 'noVocal' };
-    if (!opts.musicHasSound) return { tracks: [vocal(audio)], warning: 'onlyVocal' };
-    return { tracks: [music(audio), vocal(audio)], warning: null };
+  var FORMAT = 'showsong', FORMAT_VERSION = 2, EXT = 'showsong';
+  var ROLES = ['instrumental', 'vocal', 'other', 'video'];
+  var FILES = { instrumental: 'instrumental', vocal: 'vocal', other: 'other', video: 'video-sound' };
+  var LABELS = { instrumental: 'Instrumental', vocal: 'Vocal', video: 'Video sound' };
+  var OTHER_MIXED = 'Other sound';
+  function sources(items, spoken, look) {
+    var out = [];
+    function add(source, ref, canTag) {
+      var found = source && source.key ? look(source.key) : null;
+      if (!found || found.silent) return;
+      var role = found.video ? 'video'
+        : canTag && (source.role === 'instrumental' || source.role === 'vocal') ? source.role : 'other';
+      out.push({ ref: ref, role: role, muted: !!source.mute, name: found.name, key: source.key });
+    }
+    (items || []).forEach(function (it, i) {
+      add(it, 'i' + i, true);
+      if (it.pair && it.pair.key) add(it.pair, 'p' + i, true);
+    });
+    (spoken || []).forEach(function (it, j) { add(it, 's' + j, false); });
+    return out;
   }
-  function warningText(warning) { return warning ? WARNINGS[warning] || null : null; }
+  function trackLabel(role, group) {
+    if (role !== 'other') return LABELS[role];
+    var sameFile = group.every(function (s) { return s.key === group[0].key; });
+    return sameFile ? group[0].name : OTHER_MIXED;
+  }
+  function tracks(srcs, audio, on) {
+    if (audio !== 'wav' && audio !== 'm4a') throw new Error('unknown sound file type ' + audio);
+    if (!srcs || !srcs.length) throw new Error('nothing in this project has sound, so there is nothing to put in the show package');
+    var out = [];
+    ROLES.forEach(function (role) {
+      var group = srcs.filter(function (s) { return s.role === role; });
+      if (!group.length) return;
+      var defaultOn = group.some(function (s) { return !s.muted; });
+      out.push({
+        role: role, file: FILES[role] + '.' + audio, label: trackLabel(role, group),
+        refs: group.map(function (s) { return s.ref; }),
+        startsOn: on && typeof on[role] === 'boolean' ? on[role] : defaultOn,
+        defaultOn: defaultOn
+      });
+    });
+    return out;
+  }
+  function isolate(items, spoken, refs) {
+    var keep = {};
+    refs.forEach(function (r) { keep[r] = true; });
+    function setMute(source, ref) {
+      if (keep[ref]) delete source.mute; else source.mute = true;
+    }
+    var outItems = JSON.parse(JSON.stringify(items || []));
+    var outSpoken = JSON.parse(JSON.stringify(spoken || []));
+    outItems.forEach(function (it, i) {
+      setMute(it, 'i' + i);
+      if (it.pair) setMute(it.pair, 'p' + i);
+    });
+    outSpoken.forEach(function (it, j) { setMute(it, 's' + j); });
+    return { items: outItems, spoken: outSpoken };
+  }
   function titleFor(name, suffix) {
     var base = typeof name === 'string' ? name.trim() : '';
     return base ? base + (suffix || '') : null;
@@ -5152,7 +5225,8 @@ var ShowPackage = (function () {
       if (!t || !filled(t.file)) throw missing('sound file name');
       if (ROLES.indexOf(t.role) < 0) throw missing('sound file role');
       if (!filled(t.label)) throw missing('sound file label');
-      return { file: t.file, role: t.role, label: t.label };
+      if (typeof t.startsOn !== 'boolean') throw missing('starts-on setting');
+      return { file: t.file, role: t.role, label: t.label, startsOn: t.startsOn };
     });
     if (typeof opts.createdAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(opts.createdAt)) throw missing('date');
     return {
@@ -5204,8 +5278,8 @@ var ShowPackage = (function () {
     return out;
   }
   return {
-    FORMAT: FORMAT, FORMAT_VERSION: FORMAT_VERSION, EXT: EXT,
-    tracksFor: tracksFor, warningText: warningText, titleFor: titleFor, durationSeconds: durationSeconds, manifest: manifest,
+    FORMAT: FORMAT, FORMAT_VERSION: FORMAT_VERSION, EXT: EXT, ROLES: ROLES,
+    sources: sources, tracks: tracks, isolate: isolate, titleFor: titleFor, durationSeconds: durationSeconds, manifest: manifest,
     tolerance: tolerance, lengthCheck: lengthCheck, mismatchText: mismatchText, findLead: findLead, probeSignal: probeSignal
   };
 })();
@@ -16351,8 +16425,22 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
   function twoFiles() { return WS.id === 'karaoke' && VocalExport.check(mix.items).available && VocalExport.clean(mix.vocalExport).pick === 'both'; }
   function showPick() { return WS.id === 'karaoke' && VocalExport.clean(mix.vocalExport).pick === 'show'; }
   function showAudio() { return ui.showAudio === 'm4a' && ui.m4aOk !== false ? 'm4a' : 'wav'; }
-  function musicHasSound() { return VocalExport.forVersion(mix.items, 'music').some(function (it) { return !it.mute || !!(it.pair && !it.pair.mute); }); }
-  function showTracks(audio) { return ShowPackage.tracksFor({ hasVocal: VocalExport.check(mix.items).available, musicHasSound: musicHasSound(), audio: audio }); }
+  function showLook(key) { var e = lib[key]; return e && e.meta ? { video: e.kind === 'video', silent: !!e.meta.silent, name: e.name || key } : null; }
+  function showSources() { return ShowPackage.sources(mix.items, mix.spoken, showLook); }
+  function showTracks(audio) { return ShowPackage.tracks(showSources(), audio, VocalExport.clean(mix.vocalExport).showOn); }
+  function renderShowTracks() {
+    var list = $('showTracksList'), note = $('showTracksNote');
+    if (!showSources().length) {
+      list.innerHTML = '';
+      note.textContent = 'Nothing in this project has sound yet.';
+      return false;
+    }
+    list.innerHTML = '<span class="note">Starts on in ShowRunner</span> ' + showTracks(showAudio()).map(function (t) {
+      return '<label><input type="checkbox" data-show-role="' + t.role + '"' + (t.startsOn ? ' checked' : '') + '> ' + esc(t.label) + '</label>';
+    }).join(' ');
+    note.textContent = 'Each sound goes in the package as its own file. Ticked ones start on; the others are there, turned off, until you turn them up.';
+    return true;
+  }
   var AAC_CONFIG = { codec: 'mp4a.40.2', sampleRate: SR, numberOfChannels: 2, bitrate: 192000 };
   async function checkM4a() {
     try {
@@ -16382,13 +16470,14 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     $('vidSizeRow').hidden = !show && ui.format !== 'video';
     $('vidSize').value = String(ui.vidSize);
     $('showAudioRow').hidden = !show;
+    var showHasSound = show ? renderShowTracks() : true;
     if (show) {
       $('showAudioM4a').disabled = ui.m4aOk === false;
       $('showAudioM4a').checked = showAudio() === 'm4a'; $('showAudioWav').checked = showAudio() === 'wav';
       $('showAudioNote').textContent = ui.m4aOk === false ? 'M4A isn\'t available in this browser. Use WAV.'
         : 'Makes one .showsong file with a silent video and the sound files, all starting together, for the ShowRunner app.';
     }
-    $('exportBtn').disabled = ui.exporting || !plan.total || (show && !canVideo);
+    $('exportBtn').disabled = ui.exporting || !plan.total || (show && (!canVideo || !showHasSound));
     var full = ui.expLen === 'full' && !ProjectLength.isAuto(WS.id);
     $('lenMix').checked = !full; $('lenFull').checked = full;
     var ce = contentEnd(), k = outFactor(), pct = ProjectSpeed.clean(mix.opts.speed).pct, ceOut = ProjectSpeed.outputLength(ce, k);
@@ -16402,7 +16491,7 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     if (!plan.total) { say(''); return; }
     var v = videoShape();
     var rate = { mp3: 24000, wav: 192000, webm: 20000, video: (v.bitrate * 0.8 + 160000) / 8 }[ui.format];
-    if (show) rate = (v.bitrate * 0.8) / 8 + showTracks(showAudio()).tracks.length * (showAudio() === 'wav' ? 192000 : 24000);
+    if (show) rate = (v.bitrate * 0.8) / 8 + (showHasSound ? showTracks(showAudio()).length : 0) * (showAudio() === 'wav' ? 192000 : 24000);
     var songLen = exportLen(), outLen = ProjectSpeed.outputLength(songLen, k), mb = outLen * rate / 1e6;
     var extra = '';
     if (show) {
@@ -16768,12 +16857,12 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     var run = ui.exportRun;
     var title =ShowPackage.titleFor(mix.name, ProjectSpeed.fileSuffix(mix.opts.speed, WS.id));
     if (title === null) throw new Error('give the project a name first, because the show package needs a title');
-    var vst = VocalExport.clean(mix.vocalExport), audio = showAudio(), tp = showTracks(audio);
-    if (tp.warning && !(await askToContinue('Only one sound file', ShowPackage.warningText(tp.warning), 'Make the package'))) {
-      setExportTitle('stopped'); say('Nothing was exported.'); return;
-    }
-    var plans = tp.tracks.map(function (t) { return E.layout(Object.assign({}, mix, { items: VocalExport.forVersion(mix.items, t.version) }), metaMap()); });
-    if (plans.some(function (p) { return Math.abs(p.total - plan.total) > 0.001; })) throw new Error('the two versions came out different lengths');
+    var vst = VocalExport.clean(mix.vocalExport), audio = showAudio(), shown = showTracks(audio);
+    var plans = shown.map(function (t) {
+      var iso = ShowPackage.isolate(mix.items, mix.spoken, t.refs);
+      return E.layout(Object.assign({}, mix, { items: iso.items, spoken: iso.spoken }), metaMap());
+    });
+    if (plans.some(function (p) { return Math.abs(p.total - plan.total) > 0.001; })) throw new Error('the sound files came out different lengths');
     var ways = (await videoPlans(videoShape())).filter(function (w) { return w.container === 'mp4'; });
     if (!ways.length) throw new Error('this browser can’t make an MP4 video, which the show package needs (use Chrome or Edge)');
     await loadExportFonts();
@@ -16788,29 +16877,28 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     say('Checking the files…');
     var outLen = ProjectSpeed.outputLength(len, outFactor());
     var files = [{ name: 'video.mp4', seconds: res.video.seconds }];
-    for (var ti = 0; ti < tp.tracks.length; ti++) {
+    for (var ti = 0; ti < shown.length; ti++) {
       var got = res.audio[ti], seconds;
       if (audio === 'wav') seconds = got.frames / SR;
       else {
         try { seconds = (await Pcm.decode(await got.blob.arrayBuffer())).length / SR; }
-        catch (e) { throw new Error(tp.tracks[ti].file + ' could not be read back to check it (' + errText(e, 'unknown problem') + ')'); }
+        catch (e) { throw new Error(shown[ti].file + ' could not be read back to check it (' + errText(e, 'unknown problem') + ')'); }
       }
-      files.push({ name: tp.tracks[ti].file, seconds: seconds });
+      files.push({ name: shown[ti].file, seconds: seconds });
     }
     var chk = ShowPackage.lengthCheck(outLen, files, ShowPackage.tolerance(videoShape().fps));
     if (!chk.ok && !(await askToContinue('The files are different lengths', ShowPackage.mismatchText(chk, audio), 'Save anyway'))) {
       setExportTitle('stopped'); say('Nothing was saved.'); return;
     }
     var now = new Date();
-    var json = ShowPackage.manifest({ title: title, durationSeconds: ShowPackage.durationSeconds(outLen), tracks: tp.tracks, createdAt: now.toISOString().replace(/\.\d{3}Z$/, 'Z') });
+    var json = ShowPackage.manifest({ title: title, durationSeconds: ShowPackage.durationSeconds(outLen), tracks: shown, createdAt: now.toISOString().replace(/\.\d{3}Z$/, 'Z') });
     var pieces = E.zipFiles([
       { name: 'showsong.json', parts: [new TextEncoder().encode(JSON.stringify(json, null, 2))] },
       { name: 'video.mp4', parts: res.video.parts }
-    ].concat(tp.tracks.map(function (t, k) { return { name: t.file, parts: res.audio[k].parts }; })));
+    ].concat(shown.map(function (t, k) { return { name: t.file, parts: res.audio[k].parts }; })));
     ExportWatch.check(run);
     ui.lastExport ={ files: [{ base: base, ext: ShowPackage.EXT, blob: new Blob(pieces, { type: 'application/zip' }), parts: null }], video: true, show: true };
-    var made = ['vocals', 'music'].filter(function (v) { return tp.tracks.some(function (t) { return t.version === v; }); });
-    setVocalExport(VocalExport.withExport(vst, made, ymd(now), pad(now.getHours()) + ':' + pad(now.getMinutes()), 'show'));
+    setVocalExport(VocalExport.withExport(vst, [], ymd(now), pad(now.getHours()) + ':' + pad(now.getMinutes()), 'show', shown.map(function (t) { return t.label; })));
     renderExportNote();
     setExportTitle('done');
     await deliver();
@@ -18884,6 +18972,14 @@ var SAMPLES = [{"key":"sample:1","name":"Sample tone 1, A major","freqs":[220,27
     ['keepPitch', 'letPitch'].forEach(function (id) { $(id).onchange = function () { setProjectSpeed(Object.assign({}, mix.opts.speed, { keepPitch: id === 'keepPitch' })); }; });
     ['projSpeedPill', 'projSpeedPillHead'].forEach(function (id) { $(id).onclick = openProjectSpeed; });
     ['showAudioM4a', 'showAudioWav'].forEach(function (id) { $(id).onchange = function () { ui.showAudio = this.value; lsSet('hp.showAudio', ui.showAudio); ui.lastExport = null; $('saveAgain').hidden = true; renderExportNote(); }; });
+    $('showTracksList').addEventListener('change', function (ev) {
+      var box = ev.target, role = box && box.getAttribute('data-show-role');
+      if (!role) return;
+      var track = showTracks(showAudio()).filter(function (t) { return t.role === role; })[0];
+      if (!track) return;
+      setVocalExport(VocalExport.withShowOn(VocalExport.clean(mix.vocalExport), role, box.checked, track.defaultOn));
+      ui.lastExport = null; $('saveAgain').hidden = true; renderExportNote();
+    });
     ['vexpBoth', 'vexpVocals', 'vexpMusic', 'vexpShow'].forEach(function (id) { $(id).onchange = function () { setVocalExport(VocalExport.withPick(VocalExport.clean(mix.vocalExport), this.value)); ui.lastExport = null; $('saveAgain').hidden = true; renderExportNote(); }; });
     $('exportBtn').onclick = exportMix;
     $('exportStop').onclick = stopExport;

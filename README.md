@@ -305,12 +305,22 @@ Known limits: in separate boxes, `=` only links to Column 1; with many columns e
 1. Give the project a name. The package uses it as the song's title, so an unnamed project can't be exported this way.
 2. In **Export → Versions**, choose **Show package for ShowRunner**. The four formats grey out, because the package has its own.
 3. Under **Show package sound files**, choose **M4A, smaller** or **WAV, full quality**. If this browser can't make M4A, that choice is greyed out and says "M4A isn't available in this browser. Use WAV."
-4. Pick the video size and press **Export the mix**.
-5. Copy the `.showsong` file to both show laptops and open it in ShowRunner. Don't unzip it.
+4. Under **Starts on in ShowRunner**, tick the sounds that should play when the song loads (see below).
+5. Pick the video size and press **Export the mix**.
+6. Copy the `.showsong` file to both show laptops and open it in ShowRunner. Don't unzip it.
 
-What's inside: `video.mp4` (the lyrics video with no sound), `instrumental.m4a` or `.wav` (music only), `vocal.m4a` or `.wav` (with vocals), and `showsong.json` (the title, length and file list). Every file starts at the start of the project and runs the same length, so they play together.
+What's inside: `video.mp4` (the lyrics video with no sound), `showsong.json` (the title, length and file list), and one sound file for each kind of sound in the project, so ShowRunner can turn each one on and off and set its volume:
 
-- **One sound file.** If no track is marked Vocal, the package can only have one sound file, Instrumental, with the project's sound as it is. If every song's sound comes from its vocal track, it has only With vocals. Either way the app asks first, and you can cancel. To get both, mark the vocal track as **Vocal** in **Tracks**.
+- `instrumental.m4a` (or `.wav`): every audio file tagged **Instrumental**, on its own.
+- `vocal.m4a`: every audio file tagged **Vocal**, on its own.
+- `other.m4a`: every audio file with no tag, including spoken audio clips. It's labelled with the file's name when it all comes from one file, otherwise "Other sound".
+- `video-sound.m4a`: the sound of every video clip, together, whatever its tag and whichever lane it's in.
+
+A kind with nothing in it is left out. Every file starts at the start of the project and runs the same length, so they play together. Played all at once, they sound like the full mix, except that **Music under spoken clips** no longer dips the music, because each file is made on its own.
+
+- **Starts on.** Each sound file has a tick box. A sound is ticked when anything in it is playing in the project, and unticked when all of it is muted. Muted sounds still go in the package; they just start off, ready to turn up. Changing a tick is remembered for this project. Set it back to match the mute buttons and it follows them again.
+- **Format 2.** The package is `showsong` format 2. ShowRunner and the cue builder need their update to open it; an older ShowRunner says to update it.
+- If nothing in the project has sound yet, **Export the mix** is greyed out and the panel says so.
 - **Length warning.** After building, the app checks that every file is the same length as the video. If one is clearly off, it says which and by how much, and you can **Save anyway** or **Cancel**. Try exporting again, or choose WAV.
 - **Speed and key** carry into the package. At 90% and key −3, the file is named like `Song-2026-12-14 (90%, -3 key).showsong`, and the title inside is `My Song (90%, -3 key)`.
 - **M4A timing.** M4A adds a few hundredths of a second of silence at the start. The app measures it once and leaves that much out of the start of each M4A file, so the sound lines up exactly with the video. The very start of the song (about 0.02–0.05 s, almost always silent) is left out.

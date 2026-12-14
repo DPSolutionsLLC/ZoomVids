@@ -189,7 +189,22 @@ describe('noteText', () => {
     );
   });
 
-  test('a show package names what went in it', () => {
+  test('a show package names its sound files', () => {
+    assert.equal(
+      VocalExport.noteText({ date: '2026-12-14', time: '21:30', pkg: 'show', labels: ['Instrumental', 'Video sound'] }),
+      'Last exported 14 Dec 2026 at 21:30: show package (Instrumental and Video sound).'
+    );
+    assert.equal(
+      VocalExport.noteText({ date: '2026-12-14', time: '21:30', pkg: 'show', labels: ['Instrumental', 'Vocal', 'Video sound'] }),
+      'Last exported 14 Dec 2026 at 21:30: show package (Instrumental, Vocal and Video sound).'
+    );
+    assert.equal(
+      VocalExport.noteText({ date: '2026-12-14', time: '21:30', pkg: 'show', labels: ['Jingle Bell Rock'] }),
+      'Last exported 14 Dec 2026 at 21:30: show package (Jingle Bell Rock).'
+    );
+  });
+
+  test('an older show package note still reads as before', () => {
     assert.equal(
       VocalExport.noteText({ date: '2026-12-12', time: '21:30', made: ['vocals', 'music'], pkg: 'show' }),
       'Last exported 12 Dec 2026 at 21:30: show package (vocals and music only).'
@@ -209,9 +224,11 @@ describe('the show package pick', () => {
     assert.deepEqual(VocalExport.versionsFor('show'), ['vocals', 'music']);
   });
 
-  test('withExport keeps the show mark', () => {
-    const out = VocalExport.withExport({ pick: 'show' }, ['vocals', 'music'], '2026-12-12', '21:30', 'show');
-    assert.deepEqual(out, { pick: 'show', last: Object.assign({}, last, { pkg: 'show' }) });
+  test('withExport records a show package by its labels, not versions', () => {
+    const labels = ['Instrumental', 'Video sound'];
+    const out = VocalExport.withExport({ pick: 'show' }, [], '2026-12-14', '21:30', 'show', labels);
+    assert.deepEqual(out, { pick: 'show', last: { date: '2026-12-14', time: '21:30', pkg: 'show', labels: ['Instrumental', 'Video sound'] } });
+    assert.notEqual(out.last.labels, labels);
   });
 
   test('withExport without a package adds no mark', () => {
@@ -219,10 +236,71 @@ describe('the show package pick', () => {
     assert.equal('pkg' in out.last, false);
   });
 
+  test('clean keeps a show entry with labels', () => {
+    const showLast = { date: '2026-12-14', time: '21:30', pkg: 'show', labels: ['Instrumental', 'Video sound'] };
+    assert.deepEqual(VocalExport.clean({ pick: 'show', last: showLast }), { pick: 'show', last: showLast });
+  });
+
+  test('clean drops a show entry whose labels are blank, empty or too many, when there is no old made', () => {
+    const base = { date: '2026-12-14', time: '21:30', pkg: 'show' };
+    for (const labels of [[], [''], ['A', '  '], ['A', 'B', 'C', 'D', 'E'], [3], 'Instrumental']) {
+      assert.deepEqual(VocalExport.clean({ pick: 'show', last: Object.assign({}, base, { labels }) }), { pick: 'show' });
+    }
+  });
+
+  test('an older show entry with made still cleans and reads', () => {
+    const old = { date: '2026-12-12', time: '21:30', made: ['vocals', 'music'], pkg: 'show' };
+    const out = VocalExport.clean({ pick: 'show', last: old });
+    assert.deepEqual(out, { pick: 'show', last: old });
+    assert.equal(VocalExport.noteText(out.last), 'Last exported 12 Dec 2026 at 21:30: show package (vocals and music only).');
+  });
+
   test('clean keeps pkg show and drops any other pkg', () => {
     assert.deepEqual(VocalExport.clean({ pick: 'show', last: Object.assign({}, last, { pkg: 'show' }) }),
       { pick: 'show', last: Object.assign({}, last, { pkg: 'show' }) });
     assert.deepEqual(VocalExport.clean({ pick: 'show', last: Object.assign({}, last, { pkg: 'other' }) }),
       { pick: 'show', last });
+  });
+});
+
+describe('starts-on choices for the show package', () => {
+  const last = { date: '2026-12-14', time: '21:30', pkg: 'show', labels: ['Instrumental'] };
+
+  test('clean keeps a valid showOn, drops unknown roles and non-booleans', () => {
+    assert.deepEqual(
+      VocalExport.clean({ pick: 'show', showOn: { video: false, instrumental: true, drums: true, vocal: 'yes' } }),
+      { pick: 'show', showOn: { instrumental: true, video: false } }
+    );
+  });
+
+  test('clean drops an empty or garbage showOn', () => {
+    for (const showOn of [{}, { drums: true }, { video: 1 }, [true], 'video', null]) {
+      assert.deepEqual(VocalExport.clean({ pick: 'show', showOn }), { pick: 'show' });
+    }
+  });
+
+  test('withPick and withExport carry showOn', () => {
+    const state = { pick: 'show', last, showOn: { video: false } };
+    assert.deepEqual(VocalExport.withPick(state, 'both'), { pick: 'both', last, showOn: { video: false } });
+    const out = VocalExport.withExport(state, ['vocals'], '2026-12-15', '08:00');
+    assert.deepEqual(out, { pick: 'show', last: { date: '2026-12-15', time: '08:00', made: ['vocals'] }, showOn: { video: false } });
+  });
+
+  test('withShowOn sets a role when it differs from the default', () => {
+    const state = { pick: 'show', last };
+    const out = VocalExport.withShowOn(state, 'video', true, false);
+    assert.deepEqual(out, { pick: 'show', last, showOn: { video: true } });
+    assert.deepEqual(state, { pick: 'show', last });
+  });
+
+  test('withShowOn removes a role set back to the default, and drops showOn when empty', () => {
+    const two = { pick: 'show', showOn: { video: true, vocal: false } };
+    assert.deepEqual(VocalExport.withShowOn(two, 'video', false, false), { pick: 'show', showOn: { vocal: false } });
+    assert.deepEqual(VocalExport.withShowOn({ pick: 'show', showOn: { video: true } }, 'video', false, false), { pick: 'show' });
+  });
+
+  test('withShowOn ignores an unknown role', () => {
+    const state = { pick: 'show', showOn: { video: true } };
+    assert.deepEqual(VocalExport.withShowOn(state, 'drums', true, false), { pick: 'show', showOn: { video: true } });
   });
 });
